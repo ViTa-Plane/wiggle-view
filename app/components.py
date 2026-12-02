@@ -5,6 +5,8 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, Signal, QModelIndex, QDir
 from PySide6.QtGui import QAction
+from .helpers import normalize_path, path_key
+from .grid_maker import open_make_grid_dialog
 
 
 class TopMenuBar(QMenuBar):
@@ -60,7 +62,7 @@ class TopMenuBar(QMenuBar):
 
     def _populate_favorites_actions(self):
         """Helper method to populate favorite folder actions up to max_favorites."""
-        valid_paths = [p for p in (self.favorites or []) if p and os.path.isdir(p)][:self.max_favorites]
+        valid_paths = [normalize_path(p) for p in (self.favorites or []) if p and os.path.isdir(p)][:self.max_favorites]
         if valid_paths:
             for path in valid_paths:
                 folder_name = os.path.basename(os.path.normpath(path))
@@ -172,6 +174,16 @@ class TopMenuBar(QMenuBar):
         tools_menu.addAction(inject_action)
         tools_menu.addAction(export_action)
         tools_menu.addAction(export_comfy_action)
+
+        # Make Grid...
+        make_grid_action = QAction("Make Grid...", self)
+        make_grid_action.triggered.connect(
+            lambda _checked=False: open_make_grid_dialog(self.window() if self.window() is not None else self.parent())
+        )
+        tools_menu.addSeparator()
+        tools_menu.addAction(make_grid_action)
+
+        # settings...
         tools_menu.addSeparator()
         tools_menu.addAction(settings_action)
 
@@ -397,6 +409,8 @@ class DirectoryBrowserPanel(QFrame):
             self.folder_selected.emit(abs_path)
 
     def set_selected_folder(self, folder_path):
+        folder_path = normalize_path(folder_path)
+        folder_path = normalize_path(folder_path)
         if folder_path and os.path.isdir(folder_path):
             self.selected_folder_path = os.path.abspath(folder_path)
             index = self.fs_model.index(folder_path)
