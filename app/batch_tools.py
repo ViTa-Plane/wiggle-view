@@ -12,7 +12,13 @@ from PySide6.QtCore import QObject, QRunnable, Signal, QTimer
 from PySide6.QtWidgets import QDialog, QFileDialog
 
 from .dialogs import BatchCompleteDialog, BatchConvertDialog, NoImageSelectedDialog, ConfirmDestructiveDialog
-from .helpers import extract_image_metadata
+from .helpers import (
+    extract_image_metadata,
+    sanitize_filename_component,
+    replace_with_retry as _replace_with_retry,
+    write_bytes_atomic,
+    write_text_atomic,
+)
 from .workers import BatchConvertWorker, BatchConvertWorkerSignals, ComfyMetadataScannerTask
 
 
@@ -40,20 +46,6 @@ QScrollBar::sub-page:horizontal {
 }
 """
 
-_INVALID_FILENAME_CHARS = '<>:"/\\|?*'
-
-
-def sanitize_filename_component(name: str, fallback: str = "untitled") -> str:
-    """Sanitizes a filename stem to prevent path traversal and invalid Windows/POSIX characters."""
-    if not isinstance(name, str) or not name:
-        return fallback
-    safe = os.path.basename(name)
-    safe = safe.replace("..", "_")
-    safe = "".join("_" if (ch in _INVALID_FILENAME_CHARS or ord(ch) < 32) else ch for ch in safe)
-    safe = safe.strip(" .")
-    return safe if safe else fallback
-
-
 def _configure_non_native_file_dialog(
     parent,
     title,
@@ -78,71 +70,6 @@ def _configure_non_native_file_dialog(
             except Exception:
                 pass
     return dialog
-
-
-def _replace_with_retry(src_path, dst_path, is_closing=None, max_attempts=10, base_delay=0.05):
-    """Replaces dst_path with src_path, retrying briefly on transient Windows WinError 32 locks."""
-    last_err = None
-    for attempt in range(max_attempts):
-        if callable(is_closing) and is_closing():
-            raise RuntimeError("Operation cancelled because application is closing.")
-        try:
-            os.replace(src_path, dst_path)
-            return
-        except PermissionError as e:
-            last_err = e
-            winerror = getattr(e, "winerror", None)
-            if winerror not in (5, 32, None) and attempt == max_attempts - 1:
-                raise
-            time.sleep(min(0.5, base_delay * (1.5 ** attempt)))
-    if last_err is not None:
-        raise last_err
-
-
-def write_bytes_atomic(target_path, data_bytes, is_closing=None):
-    """Writes bytes to a temp file in the same directory and atomically replaces target_path."""
-    target_abs = os.path.abspath(target_path)
-    parent_dir = os.path.dirname(target_abs)
-    os.makedirs(parent_dir, exist_ok=True)
-
-    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".part", dir=parent_dir)
-    try:
-        try:
-            tmp_file = os.fdopen(fd, "wb")
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-
-        with tmp_file:
-            tmp_file.write(data_bytes)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-
-        try:
-            shutil.copystat(target_abs, tmp_path)
-        except OSError:
-            pass
-
-        _replace_with_retry(tmp_path, target_abs, is_closing=is_closing)
-    except Exception:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        raise
-
-
-def write_text_atomic(target_path, text_content, encoding="utf-8", newline="", is_closing=None):
-    """Writes text atomically via a same-directory temp file and os.replace."""
-    normalized_text = text_content
-    if newline is not None:
-        normalized_text = text_content.replace("\r\n", "\n").replace("\n", newline)
-    data_bytes = normalized_text.encode(encoding)
-    write_bytes_atomic(target_path, data_bytes, is_closing=is_closing)
 
 
 def _save_pil_atomic(img, target_path, is_closing=None, **save_kwargs):

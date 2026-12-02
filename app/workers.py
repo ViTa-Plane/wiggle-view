@@ -9,7 +9,14 @@ from PIL.ExifTags import TAGS, GPSTAGS
 
 from PySide6.QtCore import QRunnable, Signal, QObject, QByteArray
 from PySide6.QtGui import QImage, QImageReader
-from .helpers import DEFAULT_SETTINGS_FILE, extract_image_metadata, load_settings
+from .helpers import (
+    DEFAULT_SETTINGS_FILE,
+    extract_image_metadata,
+    load_settings,
+    sanitize_filename_component,
+    replace_with_retry as _replace_with_retry,
+    write_bytes_atomic as _write_bytes_atomic,
+)
 from .sqlite_thumb_cache import ThumbnailSQLiteCache
 
 
@@ -17,9 +24,6 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _COMFY_TEXT_KEYS = (b"workflow", b"prompt")
 _TAGS_BY_NAME = {v: k for k, v in TAGS.items()}
 _GPSTAGS_BY_NAME = {v: k for k, v in GPSTAGS.items()}
-_INVALID_FILENAME_CHARS = '<>:"/\\|?*'
-
-
 SETTINGS_FILE = DEFAULT_SETTINGS_FILE
 
 
@@ -30,17 +34,6 @@ def _ensure_pil_initialized():
             Image.init()
     except Exception:
         pass
-
-
-def sanitize_filename_component(name: str, fallback: str = "image") -> str:
-    """Sanitizes a filename stem to prevent path traversal and invalid Windows/POSIX characters."""
-    if not isinstance(name, str) or not name:
-        return fallback
-    safe = os.path.basename(name)
-    safe = safe.replace("..", "_")
-    safe = "".join("_" if (ch in _INVALID_FILENAME_CHARS or ord(ch) < 32) else ch for ch in safe)
-    safe = safe.strip(" .")
-    return safe if safe else fallback
 
 
 def _resolve_unique_output_path(out_dir, safe_stem, target_ext, src_abs=None):
@@ -61,55 +54,6 @@ def _resolve_unique_output_path(out_dir, safe_stem, target_ext, src_abs=None):
         if not os.path.exists(numbered) and (src_norm is None or os.path.normcase(numbered) != src_norm):
             return numbered
         counter += 1
-
-
-def _replace_with_retry(src_path, dst_path, max_attempts=10, base_delay=0.05):
-    """Replaces dst_path with src_path, retrying briefly on transient Windows WinError 32 locks."""
-    last_err = None
-    for attempt in range(max_attempts):
-        try:
-            os.replace(src_path, dst_path)
-            return
-        except PermissionError as e:
-            last_err = e
-            winerror = getattr(e, "winerror", None)
-            if winerror not in (5, 32, None) and attempt == max_attempts - 1:
-                raise
-            time.sleep(min(0.5, base_delay * (1.5 ** attempt)))
-    if last_err is not None:
-        raise last_err
-
-
-def _write_bytes_atomic(target_path, data_bytes):
-    """Writes bytes to a temp file in the same directory and atomically replaces target_path."""
-    target_abs = os.path.abspath(target_path)
-    parent_dir = os.path.dirname(target_abs)
-    os.makedirs(parent_dir, exist_ok=True)
-
-    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".part", dir=parent_dir)
-    try:
-        try:
-            with os.fdopen(fd, "wb") as tmp_file:
-                tmp_file.write(data_bytes)
-                tmp_file.flush()
-                os.fsync(tmp_file.fileno())
-        except Exception:
-            fd = None
-            raise
-
-        try:
-            shutil.copystat(target_abs, tmp_path)
-        except OSError:
-            pass
-
-        _replace_with_retry(tmp_path, target_abs)
-    except Exception:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        raise
 
 
 def _png_has_comfy_metadata(file_path):
