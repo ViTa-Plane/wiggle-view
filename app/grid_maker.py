@@ -5,21 +5,20 @@ import os
 import threading
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from PySide6.QtWidgets import (
-    QApplication,
-    QDialog, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
+    QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QSpinBox, QCheckBox, QComboBox, QPushButton, QFileDialog,
     QColorDialog, QFrame, QGraphicsDropShadowEffect, QSizePolicy, QListView,
     QProgressBar
 )
 from PySide6.QtCore import Qt, QTimer, QObject, QRunnable, QThreadPool, Signal
-from PySide6.QtGui import QColor, QIcon, QImage, QPixmap
+from PySide6.QtGui import QColor, QImage, QPixmap
 
-from .helpers import write_bytes_atomic
+from .helpers import write_bytes_atomic, apply_main_window_icon
 from .widgets import WindowDragHandler, TitleBar, ResizeHandleWidget
 
-MAX_GRID_MAKER_IMAGES = 40
+MAX_GRID_MAKER_IMAGES = 60
 PREVIEW_MAX_WORKERS = 4
-PREVIEW_MAX_SIDE = 720
+PREVIEW_MAX_SIDE = 1024
 SOURCE_PREVIEW_CAP = 500
 
 
@@ -529,32 +528,6 @@ class _PreviewRenderTask(QRunnable):
         )
         except RuntimeError:
             pass
-
-
-def _resolve_save_dialog_icon(owner_widget: QWidget | None) -> QIcon:
-    """Resolves the window icon from .assets/icon.ico, falling back to owner/app."""
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    candidate_paths = [
-        os.path.join(base_dir, "../assets", "icon.ico"),
-        os.path.abspath(os.path.join("../assets", "icon.ico")),
-    ]
-    for path in candidate_paths:
-        if os.path.isfile(path):
-            icon = QIcon(path)
-            if not icon.isNull():
-                return icon
-
-    w = owner_widget
-    while w is not None:
-        icon = w.windowIcon()
-        if not icon.isNull():
-            return icon
-        w = w.parentWidget()
-    app = QApplication.instance()
-    if app is not None:
-        return app.windowIcon()
-    return QIcon()
-
 
 def _style_combobox_popup(combo: QComboBox):
     view = QListView(combo)
@@ -1175,9 +1148,6 @@ class MakeGridDialog(QDialog, WindowDragHandler):
         save_dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
         save_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
         save_dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
-        icon = _resolve_save_dialog_icon(self)
-        if not icon.isNull():
-            save_dlg.setWindowIcon(icon)
         save_dlg.setStyleSheet("""
             QScrollBar:vertical,
             QScrollBar:horizontal,
@@ -1202,6 +1172,7 @@ class MakeGridDialog(QDialog, WindowDragHandler):
         """)
         out_path = ""
         try:
+            apply_main_window_icon(save_dlg, self)
             if save_dlg.exec() == QFileDialog.DialogCode.Accepted:
                 selected = save_dlg.selectedFiles()
                 if selected:

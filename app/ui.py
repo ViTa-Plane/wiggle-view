@@ -15,13 +15,12 @@ from PIL import Image
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QFrame, QGraphicsDropShadowEffect, QFileDialog, QScrollArea, QSplitter, QDialog,
-    QTextEdit
+    QTextEdit, QApplication
 )
 from PySide6.QtCore import Qt, QEvent, QThreadPool, QTimer, QRunnable, Signal, QObject, QFileSystemWatcher
-from PySide6.QtGui import QColor, QImageReader, QGuiApplication, QShortcut, QKeySequence, QAction
+from PySide6.QtGui import QColor, QImageReader, QGuiApplication, QShortcut, QKeySequence, QIcon
 
 from .img_viewer import ImageViewerWindow, DetachedImageViewerWindow
-from .grid_maker import open_make_grid_dialog
 
 from .dialogs import AboutDialog, SettingsDialog, ShortcutsDialog
 from .workers import (
@@ -33,7 +32,7 @@ from .widgets import WindowDragHandler, TitleBar, ResponsiveGridWidget, ResizeHa
 from .components import SidebarPanel, DirectoryBrowserPanel, TopMenuBar
 from .helpers import (
     DEFAULT_SETTINGS_FILE, load_settings, save_settings, format_file_size, extract_exif_metadata,
-    add_folder_to_favorites, normalize_path, path_key
+    add_folder_to_favorites, normalize_path
 )
 from .file_ops import FileOperationsController
 from .batch_tools import BatchToolsController
@@ -206,6 +205,32 @@ class MainWindow(QMainWindow, WindowDragHandler):
 
     def _is_shutting_down(self):
         return bool(self._is_closing)
+
+    def _resolve_dialog_icon(self, owner_widget=None) -> QIcon:
+        """Resolves the window icon from .assets/icon.ico, falling back to owner/app."""
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        candidate_paths = [
+            os.path.join(base_dir, "..", "assets", "icon.ico"),
+            os.path.join(base_dir,"icon.ico"),
+        ]
+        for path in candidate_paths:
+            norm = os.path.abspath(path)
+            if os.path.isfile(norm):
+                icon = QIcon(norm)
+                if not icon.isNull():
+                    return icon
+
+        w = owner_widget if owner_widget is not None else self
+        while w is not None:
+            icon = w.windowIcon()
+            if not icon.isNull():
+                return icon
+            w = w.parentWidget() if hasattr(w, "parentWidget") else None
+
+        app = QApplication.instance()
+        if app is not None:
+            return app.windowIcon()
+        return QIcon()
 
     def _refresh_cached_settings(self, settings=None):
         data = dict(settings) if isinstance(settings, dict) else load_settings(SETTINGS_FILE)

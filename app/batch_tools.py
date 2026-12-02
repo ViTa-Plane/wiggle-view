@@ -2,9 +2,6 @@ import gc
 import io
 import json
 import os
-import shutil
-import tempfile
-import time
 
 from PIL import Image, PngImagePlugin
 from PIL.ExifTags import TAGS, GPSTAGS, IFD
@@ -15,9 +12,8 @@ from .dialogs import BatchCompleteDialog, BatchConvertDialog, NoImageSelectedDia
 from .helpers import (
     extract_image_metadata,
     sanitize_filename_component,
-    replace_with_retry as _replace_with_retry,
     write_bytes_atomic,
-    write_text_atomic,
+    write_text_atomic, apply_main_window_icon
 )
 from .workers import BatchConvertWorker, BatchConvertWorkerSignals, ComfyMetadataScannerTask
 
@@ -46,6 +42,7 @@ QScrollBar::sub-page:horizontal {
 }
 """
 
+
 def _configure_non_native_file_dialog(
     parent,
     title,
@@ -56,6 +53,7 @@ def _configure_non_native_file_dialog(
     """Creates a non-native QFileDialog with scrollbar stylesheet overrides cleared."""
     dialog = QFileDialog(parent, title, start_dir, name_filter)
     dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+    apply_main_window_icon(dialog, parent)
     if directories_only:
         dialog.setFileMode(QFileDialog.FileMode.Directory)
         dialog.setOption(QFileDialog.Option.ShowDirsOnly, True)
@@ -227,9 +225,6 @@ class _BatchFunctionWorker(QRunnable):
                 except Exception:
                     pass
             return
-        gc_was_enabled = gc.isenabled()
-        if gc_was_enabled:
-            gc.disable()
         gc_was_enabled = gc.isenabled()
         if gc_was_enabled:
             gc.disable()

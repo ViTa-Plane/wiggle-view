@@ -409,3 +409,23 @@ def path_key(path) -> str:
         return os.path.normcase(norm).lower()
     except Exception:
         return norm.lower()
+
+def apply_main_window_icon(dialog, owner_widget=None):
+    """Applies MainWindow._resolve_dialog_icon(owner_widget) to a Save / Save As dialogs."""
+    if dialog is None:
+        return
+
+    win = owner_widget
+    while win is not None and not hasattr(win, "_resolve_dialog_icon"):
+        win = win.parentWidget() if hasattr(win, "parentWidget") else None
+
+    if win is None and hasattr(owner_widget, "parent_window"):
+        pw = owner_widget.parent_window
+        while pw is not None and not hasattr(pw, "_resolve_dialog_icon"):
+            pw = pw.parentWidget() if hasattr(pw, "parentWidget") else None
+        win = pw
+
+    if win is not None:
+        icon = win._resolve_dialog_icon(owner_widget)
+        if not icon.isNull():
+            dialog.setWindowIcon(icon)
