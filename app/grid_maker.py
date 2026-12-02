@@ -5,18 +5,19 @@ import os
 import threading
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QSpinBox, QCheckBox, QComboBox, QPushButton, QFileDialog,
     QColorDialog, QFrame, QGraphicsDropShadowEffect, QSizePolicy, QListView,
     QProgressBar
 )
 from PySide6.QtCore import Qt, QTimer, QObject, QRunnable, QThreadPool, Signal
-from PySide6.QtGui import QColor, QImage, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPixmap
 
 from .helpers import write_bytes_atomic
 from .widgets import WindowDragHandler, TitleBar, ResizeHandleWidget
 
-MAX_GRID_MAKER_IMAGES = 80
+MAX_GRID_MAKER_IMAGES = 40
 PREVIEW_MAX_WORKERS = 4
 PREVIEW_MAX_SIDE = 720
 SOURCE_PREVIEW_CAP = 500
@@ -129,8 +130,10 @@ def _format_label(file_path: str, index: int, mode: str) -> str:
 def _pil_to_qpixmap(pil_img: Image.Image) -> QPixmap:
     rgb = pil_img.convert("RGB")
     w, h = rgb.size
+    stride = w * 3
     raw = rgb.tobytes("raw", "RGB")
-    qimg = QImage(raw, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+    qimg = QImage(raw, w, h, stride, QImage.Format.Format_RGB888).copy()
+    del raw, rgb
     return QPixmap.fromImage(qimg)
 
 
@@ -515,7 +518,8 @@ class _PreviewRenderTask(QRunnable):
 
         if self.cancel_check():
             return
-        self.signals.finished.emit(
+        try:
+            self.signals.finished.emit(
             self.req_id,
             pil_img,
             self.params["full_w"],
@@ -523,6 +527,33 @@ class _PreviewRenderTask(QRunnable):
             self.params["columns"],
             self.params["eff_rows"],
         )
+        except RuntimeError:
+            pass
+
+
+def _resolve_save_dialog_icon(owner_widget: QWidget | None) -> QIcon:
+    """Resolves the window icon from .assets/icon.ico, falling back to owner/app."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    candidate_paths = [
+        os.path.join(base_dir, "../assets", "icon.ico"),
+        os.path.abspath(os.path.join("../assets", "icon.ico")),
+    ]
+    for path in candidate_paths:
+        if os.path.isfile(path):
+            icon = QIcon(path)
+            if not icon.isNull():
+                return icon
+
+    w = owner_widget
+    while w is not None:
+        icon = w.windowIcon()
+        if not icon.isNull():
+            return icon
+        w = w.parentWidget()
+    app = QApplication.instance()
+    if app is not None:
+        return app.windowIcon()
+    return QIcon()
 
 
 def _style_combobox_popup(combo: QComboBox):
@@ -640,11 +671,21 @@ class MakeGridDialog(QDialog, WindowDragHandler):
         self._preview_request_id += 1
         if hasattr(self, "_preview_timer") and self._preview_timer is not None:
             self._preview_timer.stop()
-        if hasattr(self, "_thread_pool") and self._thread_pool is not None:
-            self._thread_pool.clear()
-            self._thread_pool.waitForDone(500)
+            try:
+                self._preview_timer.timeout.disconnect(self._start_preview_job)
+            except Exception:
+                pass
         if hasattr(self, "container") and self.container is not None:
             self.container.setGraphicsEffect(None)
+        if hasattr(self, "_thread_pool") and self._thread_pool is not None:
+            self._thread_pool.clear()
+            self._thread_pool.waitForDone(3000)
+        self._raw_preview_pixmap = None
+        if hasattr(self, "lbl_preview") and self.lbl_preview is not None:
+            try:
+                self.lbl_preview.clear()
+            except Exception:
+                pass
         with self._cache_lock:
             self._source_cache.clear()
             self._cell_cache.clear()
@@ -1125,12 +1166,48 @@ class MakeGridDialog(QDialog, WindowDragHandler):
             return
 
         default_out = os.path.join(self.default_dir, "grid_output.png")
-        out_path, _ = QFileDialog.getSaveFileName(
-            self,
+        save_dlg = QFileDialog(
+            None,
             "Save Grid Image As",
             default_out,
             "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg);;WebP Image (*.webp)",
         )
+        save_dlg.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        save_dlg.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        save_dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+        icon = _resolve_save_dialog_icon(self)
+        if not icon.isNull():
+            save_dlg.setWindowIcon(icon)
+        save_dlg.setStyleSheet("""
+            QScrollBar:vertical,
+            QScrollBar:horizontal,
+            QScrollBar::handle:vertical,
+            QScrollBar::handle:horizontal,
+            QScrollBar::add-line:vertical,
+            QScrollBar::sub-line:vertical,
+            QScrollBar::add-line:horizontal,
+            QScrollBar::sub-line:horizontal,
+            QScrollBar::add-page:vertical,
+            QScrollBar::sub-page:vertical,
+            QScrollBar::add-page:horizontal,
+            QScrollBar::sub-page:horizontal,
+            QScrollBar::up-arrow:vertical,
+            QScrollBar::down-arrow:vertical,
+            QScrollBar::left-arrow:horizontal,
+            QScrollBar::right-arrow:horizontal {
+                background: palette(base);
+                color: palette(text);
+                border: none;
+            }
+        """)
+        out_path = ""
+        try:
+            if save_dlg.exec() == QFileDialog.DialogCode.Accepted:
+                selected = save_dlg.selectedFiles()
+                if selected:
+                    out_path = selected[0]
+        finally:
+            save_dlg.deleteLater()
         if not out_path:
             return
 
@@ -1200,6 +1277,9 @@ def open_make_grid_dialog(main_window):
 
     default_dir = getattr(main_window, "current_folder", "") or os.path.dirname(selected[0])
     dlg = MakeGridDialog(selected, default_dir=default_dir, parent=main_window)
-    if dlg.exec() == QDialog.DialogCode.Accepted and getattr(dlg, "saved_path", None):
-        if hasattr(main_window, "set_status"):
-            main_window.set_status(f"Saved grid image: {os.path.basename(dlg.saved_path)}")
+    try:
+        if dlg.exec() == QDialog.DialogCode.Accepted and getattr(dlg, "saved_path", None):
+            if hasattr(main_window, "set_status"):
+                main_window.set_status(f"Saved grid image: {os.path.basename(dlg.saved_path)}")
+    finally:
+        dlg.deleteLater()
