@@ -4,13 +4,13 @@ import time
 from PIL import Image
 from PySide6.QtCore import QObject, QRunnable, QTimer, Signal
 
-from .helpers import load_settings
+from .helpers import load_settings, normalize_path, path_key
 from .workers import AnimatedGifScannerTask, ComfyMetadataScannerTask
 
 
 def _path_key(path):
     """Normalizes a filesystem path into a case-insensitive lookup key."""
-    return os.path.normcase(os.path.abspath(path)).lower()
+    return path_key(path)
 
 
 class ChildFolderScanSignals(QObject):

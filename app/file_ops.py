@@ -11,22 +11,14 @@ from PySide6.QtWidgets import (
     QHeaderView, QPushButton, QLabel, QFrame, QGraphicsDropShadowEffect
 )
 
-from .helpers import load_settings
+from .helpers import (
+    load_settings,
+    sanitize_filename_component,
+    replace_with_retry as _replace_with_retry,
+    write_bytes_atomic,
+    write_text_atomic,
+)
 from .widgets import WindowDragHandler, TitleBar
-
-_INVALID_FILENAME_CHARS = '<>:"/\\|?*'
-
-
-def sanitize_filename_component(name: str, fallback: str = "file") -> str:
-    """Sanitizes a filename so path separators, traversal sequences, or invalid chars cannot escape target dirs."""
-    if not isinstance(name, str) or not name:
-        return fallback
-    safe = os.path.basename(name)
-    safe = safe.replace("..", "_")
-    safe = "".join("_" if (ch in _INVALID_FILENAME_CHARS or ord(ch) < 32) else ch for ch in safe)
-    safe = safe.strip(" .")
-    return safe if safe else fallback
-
 
 def build_rename_plan(paths, pattern: str, start_index: int = 1, pad_width: int = 0, lowercase_ext: bool = False):
     """Computes collision-safe rename operations for single or multiple files.
