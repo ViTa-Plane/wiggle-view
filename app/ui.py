@@ -18,9 +18,11 @@ from PySide6.QtWidgets import (
     QTextEdit
 )
 from PySide6.QtCore import Qt, QEvent, QThreadPool, QTimer, QRunnable, Signal, QObject, QFileSystemWatcher
-from PySide6.QtGui import QColor, QImageReader, QGuiApplication, QShortcut, QKeySequence
+from PySide6.QtGui import QColor, QImageReader, QGuiApplication, QShortcut, QKeySequence, QAction
 
 from .img_viewer import ImageViewerWindow, DetachedImageViewerWindow
+from .grid_maker import open_make_grid_dialog
+
 from .dialogs import AboutDialog, SettingsDialog, ShortcutsDialog
 from .workers import (
     ThumbnailSignalEmitter, ThumbnailLoaderTask, FolderScannerSignals, FolderScannerTask,
@@ -31,7 +33,7 @@ from .widgets import WindowDragHandler, TitleBar, ResponsiveGridWidget, ResizeHa
 from .components import SidebarPanel, DirectoryBrowserPanel, TopMenuBar
 from .helpers import (
     DEFAULT_SETTINGS_FILE, load_settings, save_settings, format_file_size, extract_exif_metadata,
-    add_folder_to_favorites
+    add_folder_to_favorites, normalize_path, path_key
 )
 from .file_ops import FileOperationsController
 from .batch_tools import BatchToolsController
@@ -623,7 +625,6 @@ class MainWindow(QMainWindow, WindowDragHandler):
 
         if folder and os.path.isdir(folder):
             abs_folder = os.path.abspath(folder)
-            print(f"abs_folder: {abs_folder}")
             self.left_browser.set_selected_folder(abs_folder)
             self.load_images_from_folder(abs_folder)
             self._center_folder_in_tree_for_path(abs_folder)
@@ -677,6 +678,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
             self.load_images_from_folder(folder_path)
 
     def load_images_from_folder(self, folder_path):
+        folder_path = normalize_path(folder_path)
         if self._is_closing or not _qt_alive(self) or not folder_path or not os.path.exists(folder_path):
             return
 
@@ -1305,6 +1307,14 @@ class MainWindow(QMainWindow, WindowDragHandler):
             elif hasattr(self, "_normal_container_style"):
                 self.container.setStyleSheet(self._normal_container_style)
 
+        handle = getattr(self, "resize_handle", None)
+        if handle is not None and _qt_alive(handle):
+            if hasattr(handle, "sync_visibility"):
+                handle.sync_visibility(self)
+            else:
+                handle.setVisible(not is_max)
+                handle.setEnabled(not is_max)
+
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange:
@@ -1312,6 +1322,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._sync_maximized_frame()
         self._schedule_keep_selected_in_view()
 
     def keyPressEvent(self, event):
@@ -1374,6 +1385,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
             self.open_image_viewer(target_path)
 
     def jump_to_favorite_folder(self, folder_path):
+        folder_path = normalize_path(folder_path)
         if folder_path and os.path.isdir(folder_path):
             abs_folder = os.path.abspath(folder_path)
             self.load_images_from_folder(abs_folder)
@@ -1428,7 +1440,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
 
             if hasattr(self, "thumb_db_cache") and self.thumb_db_cache is not None:
                 self.thumb_db_cache.purge_loose_jpeg_files()
-                self.thread_pool.start(CacheCleanupTask(self.thumb_cache_dir))
+            self.thread_pool.start(CacheCleanupTask(self.thumb_cache_dir))
 
             self.folder_scan_cache.clear()
             if self.current_watched_dir and os.path.isdir(self.current_watched_dir):
@@ -1437,7 +1449,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
             elif not getattr(grid, "selected_file_paths", None):
                 self.set_footer_status(self.build_full_gallery_status())
 
-            self.set_status("Ready")
+        self.set_status("Ready")
 
     def show_about_dialog(self):
         self.set_status("Viewing About Dialog...")

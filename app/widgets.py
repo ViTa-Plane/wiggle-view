@@ -53,7 +53,38 @@ class ResizeHandleWidget(QWidget):
             return self.parent_window
         return self.window()
 
+    def _can_resize_window(self, win) -> bool:
+        return win is not None and not win.isMaximized() and not win.isMinimized() and not win.isFullScreen()
+
+    def _release_drag_grab(self):
+        self.dragging = False
+        self.hovered = False
+        self.unsetCursor()
+        try:
+            self.releaseMouse()
+        except RuntimeError:
+            pass
+
+    def sync_visibility(self, win=None):
+        target = win if win is not None else self._target_window()
+        locked = bool(target is not None and (target.isMaximized() or target.isFullScreen()))
+        if locked and self.dragging:
+            self._release_drag_grab()
+        self.setVisible(not locked)
+        self.setEnabled(not locked)
+        if locked:
+            self.hovered = False
+            self.unsetCursor()
+        self.update()
+
     def enterEvent(self, event):
+        win = self._target_window()
+        if not self._can_resize_window(win):
+            self.hovered = False
+            self.unsetCursor()
+            self.update()
+            event.ignore()
+            return
         self.hovered = True
         self.setCursor(Qt.CursorShape.SizeFDiagCursor)
         self.update()
@@ -69,7 +100,7 @@ class ResizeHandleWidget(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             win = self._target_window()
-            if win is not None and not win.isFullScreen():
+            if self._can_resize_window(win):
                 self.dragging = True
                 self.drag_start_pos = event.globalPosition().toPoint()
                 self.start_geometry = win.geometry()
@@ -80,12 +111,18 @@ class ResizeHandleWidget(QWidget):
                 self.grabMouse()
                 event.accept()
                 return
+            event.ignore()
+            return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        win = self._target_window()
+        if self.dragging and not self._can_resize_window(win):
+            self._release_drag_grab()
+            event.ignore()
+            return
         if self.dragging and (event.buttons() & Qt.MouseButton.LeftButton):
-            win = self._target_window()
-            if win is not None and not win.isFullScreen():
+            if self._can_resize_window(win):
                 delta = event.globalPosition().toPoint() - self.drag_start_pos
                 new_w = max(win.minimumWidth(), self.start_geometry.width() + delta.x())
                 new_h = max(win.minimumHeight(), self.start_geometry.height() + delta.y())
@@ -96,17 +133,14 @@ class ResizeHandleWidget(QWidget):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.dragging:
-            self.dragging = False
-            try:
-                self.releaseMouse()
-            except RuntimeError:
-                pass
+            self._release_drag_grab()
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
-        if not self.isVisible() or self.width() <= 0 or self.height() <= 0:
+        win = self._target_window()
+        if not self.isVisible() or not self._can_resize_window(win) or self.width() <= 0 or self.height() <= 0:
             return
 
         painter = QPainter(self)
@@ -119,7 +153,6 @@ class ResizeHandleWidget(QWidget):
             pen = QPen(stroke, 1.5)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
-
 
             if not True:
                 w = self.width()
@@ -218,8 +251,8 @@ class TitleBar(QWidget, WindowDragHandler):
     def mouseReleaseEvent(self, event):
         if self.parent_window is not None:
             self.parent_window._dragging_window = False
-        if hasattr(self.parent_window, "_locked_pos"):
-            self.parent_window._locked_pos = self.parent_window.pos()
+            if hasattr(self.parent_window, "_locked_pos"):
+                self.parent_window._locked_pos = self.parent_window.pos()
         self.handle_mouse_release(event)
 
 
@@ -692,8 +725,8 @@ class ResponsiveGridWidget(QWidget):
                     if not px_valid:
                         painter.fillRect(QRect(img_x, img_y, self.image_size, self.image_size), placeholder_bg)
 
-                        if has_worker_pool and not self.is_thumbnail_pending(file_path):
-                            queued_updates.append((file_path, item.get("thumb_path")))
+                    if has_worker_pool and not self.is_thumbnail_pending(file_path):
+                        queued_updates.append((file_path, item.get("thumb_path")))
 
                     badge_cursor_x = img_x + self.image_size - 6
                     badge_y = img_y + 6
