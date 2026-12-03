@@ -793,6 +793,10 @@ class ResponsiveGridWidget(QWidget):
                 and hasattr(main_window, "thread_pool")
                 and hasattr(main_window, "thumbnail_signals")
             )
+            folder_ctrl = getattr(main_window, "folder_view", None) if main_window is not None else None
+            can_paint_folder_cards = (
+                folder_ctrl is not None and hasattr(folder_ctrl, "paint_folder_card_body")
+            )
 
             queued_updates = []
 
@@ -823,8 +827,7 @@ class ResponsiveGridWidget(QWidget):
                     img_y = y + 8
                     img_rect = QRect(img_x, img_y, self.image_size, self.image_size)
 
-                    folder_ctrl = getattr(main_window, "folder_view", None) if main_window is not None else None
-                    if is_folder_item(item) and folder_ctrl is not None and hasattr(folder_ctrl, "paint_folder_card_body"):
+                    if can_paint_folder_cards and is_folder_item(item):
                         folder_ctrl.paint_folder_card_body(painter, item, img_rect, is_selected, placeholder_bg)
                     else:
                         px = self.pixmap_cache.get(file_path)
