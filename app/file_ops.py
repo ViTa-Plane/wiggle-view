@@ -6,19 +6,18 @@ from PIL import Image
 from PySide6.QtCore import Qt, QMimeData, QUrl
 from PySide6.QtGui import QColor, QGuiApplication
 from PySide6.QtWidgets import (
-    QMenu, QMessageBox, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QLineEdit, QSpinBox, QCheckBox, QTableWidget, QTableWidgetItem,
-    QHeaderView, QPushButton, QLabel, QFrame, QGraphicsDropShadowEffect
+    QMenu, QMessageBox, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit, QSpinBox, QCheckBox,
+    QTableWidget, QTableWidgetItem, QHeaderView, QPushButton, QLabel, QFrame, QGraphicsDropShadowEffect
 )
 
 from .helpers import (
-    load_settings,
-    sanitize_filename_component,
-    replace_with_retry as _replace_with_retry,
-    write_bytes_atomic,
-    write_text_atomic,
+    load_settings, sanitize_filename_component, replace_with_retry as _replace_with_retry,
+    write_bytes_atomic, write_text_atomic,
 )
 from .widgets import WindowDragHandler, TitleBar
+
+_ARCHIVE_PAGE_EXTS = (".cbz", ".cbr")
+
 
 def build_rename_plan(paths, pattern: str, start_index: int = 1, pad_width: int = 0, lowercase_ext: bool = False):
     """Computes collision-safe rename operations for single or multiple files.
@@ -126,7 +125,7 @@ class RenamePreviewDialog(QDialog, WindowDragHandler):
         self.resize(780 if self.is_batch else 640, 500 if self.is_batch else 440)
         self.setMinimumSize(540 if self.is_batch else 540, 420 if self.is_batch else 410)
         self.setWindowFlags(
-            Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowSystemMenuHint
+            Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint | Qt.WindowSystemMenuHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
@@ -388,6 +387,90 @@ class FileOperationsController:
         self._redo_stack = []
         self._cut_source_paths = []
 
+    def is_archive_page_path(self, path):
+        """Returns True if `path` belongs to a read-only .cbz/.cbr archive view or page item."""
+        if not path:
+            return False
+        abs_p = os.path.abspath(path)
+        items_by_path = getattr(self.win, "items_by_path", None) or {}
+        item = items_by_path.get(abs_p) or items_by_path.get(path)
+        if isinstance(item, dict):
+            if bool(item.get("read_only", False)) or bool(item.get("archive_source")):
+                return True
+
+        watched = getattr(self.win, "current_watched_dir", None)
+        if watched and isinstance(watched, str) and watched.lower().endswith(_ARCHIVE_PAGE_EXTS):
+            if os.path.isfile(watched):
+                return True
+
+        for loaded in getattr(self.win, "loaded_items", None) or ():
+            if isinstance(loaded, dict) and os.path.abspath(loaded.get("file_path", "")) == abs_p:
+                if bool(loaded.get("read_only", False)) or bool(loaded.get("archive_source")):
+                    return True
+        return False
+
+    def _filter_writable_paths(self, paths, action_verb):
+        """Separates writable paths from read-only archive page paths and reports blocked items."""
+        allowed = []
+        blocked = []
+        seen = set()
+        for p in (paths or []):
+            if not p:
+                continue
+            abs_p = os.path.abspath(p)
+            if abs_p in seen:
+                continue
+            seen.add(abs_p)
+            if self.is_archive_page_path(abs_p):
+                blocked.append(abs_p)
+            else:
+                allowed.append(abs_p)
+
+        if blocked and hasattr(self.win, "set_status"):
+            self.win.set_status(
+                f"Blocked {action_verb} on {len(blocked)} read-only archive page(s) (.cbz/.cbr)."
+            )
+        return allowed, blocked
+
+    def _refresh_grid_after_file_op(self):
+        win = self.win
+        if win is None:
+            return
+        if hasattr(win, "_apply_folder_cards_if_enabled"):
+            win._apply_folder_cards_if_enabled()
+        if hasattr(win, "sort_loaded_items_quietly"):
+            win.sort_loaded_items_quietly()
+        if hasattr(win, "_apply_folder_cards_if_enabled"):
+            win._apply_folder_cards_if_enabled()
+        if hasattr(win, "rebuild_path_index"):
+            win.rebuild_path_index()
+
+        image_only = [
+            it for it in getattr(win, "loaded_items", [])
+            if not (isinstance(it, dict) and it.get("is_folder"))
+        ]
+        watched = getattr(win, "current_watched_dir", None)
+        if watched and hasattr(win, "folder_scan_cache") and isinstance(win.folder_scan_cache, dict):
+            win.folder_scan_cache[watched] = list(image_only)
+            win.folder_scan_cache[os.path.abspath(watched)] = list(image_only)
+
+        grid = getattr(win, "workspace_grid", None)
+        if grid is not None:
+            if hasattr(win, "needs_layout_update"):
+                win.needs_layout_update = False
+            if hasattr(win, "grid_repaint_timer") and win.grid_repaint_timer.isActive():
+                win.grid_repaint_timer.stop()
+            grid.set_cards(win.loaded_items)
+            grid.updateGeometry()
+            grid.update()
+
+        scroll_area = getattr(win, "scroll_area", None)
+        if scroll_area is not None and scroll_area.viewport() is not None:
+            scroll_area.viewport().update()
+
+        if hasattr(win, "_sync_viewer_items_order"):
+            win._sync_viewer_items_order()
+
     def record_undo_action(self, action):
         self._undo_stack.append(action)
         for discarded in self._redo_stack:
@@ -409,6 +492,8 @@ class FileOperationsController:
         if self.win.current_watched_dir:
             self.win.folder_scan_cache.pop(os.path.abspath(self.win.current_watched_dir), None)
         self.win.folder_sync.perform_smooth_folder_sync()
+        if hasattr(self.win, "folder_view") and hasattr(self.win.folder_view, "refresh_folder_previews"):
+            self.win.folder_view.refresh_folder_previews(sorted(affected_dirs))
 
     def ensure_folder_in_watch_and_cache(self, folder_path):
         if not folder_path or not os.path.isdir(folder_path):
@@ -547,18 +632,17 @@ class FileOperationsController:
         self.refresh_after_history_op(affected)
 
     def rename_selected_files(self, paths):
+        writable_paths, _ = self._filter_writable_paths(paths, "rename")
         unique_paths = []
         seen = set()
-        for p in (paths or []):
-            if not p:
-                continue
+        for p in writable_paths:
             abs_p = os.path.abspath(p)
             if abs_p not in seen and os.path.isfile(abs_p):
                 seen.add(abs_p)
                 unique_paths.append(abs_p)
 
         if not unique_paths:
-            self.win.set_status("Rename failed: No image(s) selected.")
+            self.win.set_status("Rename failed: No writable image(s) selected.")
             return
 
         dlg = RenamePreviewDialog(unique_paths, parent=self.win)
@@ -633,10 +717,7 @@ class FileOperationsController:
                     for p in self.win.workspace_grid.selected_file_paths
                 }
 
-            self.win.rebuild_path_index()
-            if self.win.current_watched_dir in self.win.folder_scan_cache:
-                self.win.folder_scan_cache[self.win.current_watched_dir] = list(self.win.loaded_items)
-            self.win.apply_sorting()
+            self._refresh_grid_after_file_op()
 
             msg = f"Renamed {len(renamed_records)} file(s) (Ctrl+Z to undo)."
             if failed_errors:
@@ -650,13 +731,21 @@ class FileOperationsController:
             return
 
         is_copy = bool(QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier)
+        if not is_copy:
+            writable_paths, _ = self._filter_writable_paths(src_paths, "move")
+            if not writable_paths:
+                return
+            effective_paths = writable_paths
+        else:
+            effective_paths = [os.path.abspath(p) for p in src_paths if p]
+
         target_abs = os.path.abspath(target_folder)
         processed_records = []
 
         if self.win.current_watched_dir:
             self.win.file_watcher.removePaths(self.win.file_watcher.directories())
 
-        for src in src_paths:
+        for src in effective_paths:
             src_abs = os.path.abspath(src)
             if not os.path.exists(src_abs):
                 continue
@@ -700,12 +789,18 @@ class FileOperationsController:
                 self.win.folder_scan_cache.pop(os.path.abspath(self.win.current_watched_dir), None)
             self.win.folder_sync.perform_smooth_folder_sync()
             self.refresh_target_folder_if_active(target_abs)
+            if hasattr(self.win, "folder_view") and hasattr(self.win.folder_view, "refresh_folder_previews"):
+                folders = sorted(
+                    {d for d in ([target_abs] + [os.path.dirname(p) for p in effective_paths if p]) if d}
+                )
+                self.win.folder_view.refresh_folder_previews(folders)
             self.win.set_status(
                 f"{action_past} {len(processed_records)} file(s) to {os.path.basename(target_abs)} (Ctrl+Z to undo)"
             )
 
     def show_grid_context_menu(self, pos):
         selected_paths = self.win.get_target_file_paths()
+        any_readonly = any(self.is_archive_page_path(p) for p in selected_paths)
 
         menu = QMenu(self.win)
         menu.setStyleSheet("""
@@ -742,13 +837,13 @@ class FileOperationsController:
             self.win.workspace_grid.selected_file_paths) > 0
 
         copy_action.setEnabled(has_selection)
-        cut_action.setEnabled(has_selection)
-        rename_action.setEnabled(has_selection)
-        delete_action.setEnabled(has_selection)
+        cut_action.setEnabled(has_selection and not any_readonly)
+        rename_action.setEnabled(has_selection and not any_readonly)
+        delete_action.setEnabled(has_selection and not any_readonly)
 
         clipboard = QGuiApplication.clipboard()
         mime_data = clipboard.mimeData()
-        paste_action.setEnabled(mime_data.hasUrls())
+        paste_action.setEnabled(mime_data.hasUrls() and not self.is_archive_page_path(getattr(self.win, "current_watched_dir", None)))
 
         action = menu.exec(self.win.workspace_grid.mapToGlobal(pos))
 
@@ -767,6 +862,9 @@ class FileOperationsController:
         if not hasattr(self.win, 'current_watched_dir') or not self.win.current_watched_dir:
             self.win.set_status("No active folder destination for pasting.")
             return
+        if self.is_archive_page_path(self.win.current_watched_dir):
+            self.win.set_status("Blocked paste into read-only archive (.cbz/.cbr).")
+            return
 
         clipboard = QGuiApplication.clipboard()
         mime_data = clipboard.mimeData()
@@ -783,7 +881,7 @@ class FileOperationsController:
         copied_records = []
         moved_records = []
         success_count = 0
-        cut_paths = self._cut_source_paths
+        cut_paths = [p for p in (self._cut_source_paths or []) if not self.is_archive_page_path(p)]
         dest_dir_abs = os.path.abspath(self.win.current_watched_dir)
 
         for url in mime_data.urls():
@@ -833,7 +931,8 @@ class FileOperationsController:
                         "size": file_stats.st_size,
                         "mtime": file_stats.st_mtime,
                         "thumb_path": None,
-                        "has_comfy": has_comfy
+                        "has_comfy": has_comfy,
+                        "is_animated_gif": False,
                     }
 
                     newly_added_items.append(item_data)
@@ -853,18 +952,21 @@ class FileOperationsController:
                 self.record_undo_action({"type": "move", "pairs": moved_records})
 
             self.win.loaded_items.extend(newly_added_items)
-            self.win.rebuild_path_index()
-            if self.win.current_watched_dir in self.win.folder_scan_cache:
-                self.win.folder_scan_cache[self.win.current_watched_dir] = list(self.win.loaded_items)
-            self.win.apply_sorting()
+            self._refresh_grid_after_file_op()
             self.win.set_status(f"Successfully processed {success_count} file(s).")
         else:
             self.win.set_status("No valid image files pasted.")
 
     def copy_selected_files(self, paths, cut=False):
-        raw_paths = list(paths) if paths else [
-            item["file_path"] for item in self.win.loaded_items if item.get("file_path")
-        ]
+        if cut:
+            writable_paths, _ = self._filter_writable_paths(paths, "cut/move")
+            if not writable_paths:
+                return
+            raw_paths = writable_paths
+        else:
+            raw_paths = list(paths) if paths else [
+                item["file_path"] for item in self.win.loaded_items if item.get("file_path")
+            ]
 
         unique_paths = []
         seen = set()
@@ -960,8 +1062,9 @@ class FileOperationsController:
         return False, last_err or "No Recycle Bin backend available."
 
     def delete_selected_files(self, paths):
-        if not paths:
-            self.win.status_label.setText("Status: Deletion failed - No valid images selected.")
+        writable_paths, _ = self._filter_writable_paths(paths, "delete")
+        if not writable_paths:
+            self.win.status_label.setText("Status: Deletion failed - No writable images selected.")
             return
 
         settings = load_settings(self.settings_file)
@@ -971,7 +1074,7 @@ class FileOperationsController:
         if confirm_enabled:
             reply = QMessageBox.question(
                 self.win, "Confirm Delete",
-                f"Are you sure you want to move {len(paths)} selected file(s) to the Recycle Bin?",
+                f"Are you sure you want to move {len(writable_paths)} selected file(s) to the Recycle Bin?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No
             )
@@ -988,7 +1091,7 @@ class FileOperationsController:
         deleted_records = []
         failed_errors = []
 
-        for path in paths:
+        for path in writable_paths:
             norm_path = os.path.abspath(path)
             if os.path.exists(norm_path):
                 if use_undo_staging:
@@ -1019,16 +1122,23 @@ class FileOperationsController:
 
             self.win.loaded_items = [
                 item for item in self.win.loaded_items
-                if os.path.abspath(item["file_path"]) not in deleted_paths
+                if not item.get("file_path") or os.path.abspath(item["file_path"]) not in deleted_paths
             ]
+            if hasattr(self.win, "_apply_folder_cards_if_enabled"):
+                self.win._apply_folder_cards_if_enabled()
             self.win.rebuild_path_index()
+            image_only = [
+                it for it in self.win.loaded_items
+                if not (isinstance(it, dict) and it.get("is_folder"))
+            ]
             if self.win.current_watched_dir in self.win.folder_scan_cache:
-                self.win.folder_scan_cache[self.win.current_watched_dir] = list(self.win.loaded_items)
+                self.win.folder_scan_cache[self.win.current_watched_dir] = list(image_only)
 
             self.win.workspace_grid.set_cards(self.win.loaded_items)
+            self.win.workspace_grid.update()
 
             deleted_count = len(deleted_paths)
-            total_remaining = len(self.win.loaded_items)
+            total_remaining = len(image_only)
             if use_undo_staging:
                 status_msg = f"Deleted {deleted_count} file(s) (Ctrl+Z to undo). Total remaining: {total_remaining}"
             else:

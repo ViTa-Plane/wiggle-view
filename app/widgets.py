@@ -6,8 +6,7 @@ from PySide6.QtGui import QColor, QPixmap, QPainter, QFont, QPen, QMouseEvent, Q
 from PySide6.QtWidgets import QWidget, QSizePolicy, QLabel, QPushButton, QHBoxLayout, QVBoxLayout, QApplication
 from .helpers import DEFAULT_SETTINGS_FILE, load_settings
 from .workers import ThumbnailLoaderTask
-
-from pathlib import Path
+from .folder_view import is_folder_item
 
 SETTINGS_FILE = DEFAULT_SETTINGS_FILE
 
@@ -270,6 +269,9 @@ class ResponsiveGridWidget(QWidget):
         self.selected_file_paths = set()
         self.last_clicked_index = None
 
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
         settings_init = load_settings(SETTINGS_FILE)
         self.debug_mode = bool(settings_init.get("debug_mode", False))
 
@@ -361,9 +363,119 @@ class ResponsiveGridWidget(QWidget):
         super().resizeEvent(event)
         self.updateGeometry()
 
+    def _get_child_folder_stack(self):
+        stack = getattr(self, "_child_folder_stack", None)
+        if stack is None:
+            stack = []
+            self._child_folder_stack = stack
+        return stack
+
+    def _record_child_folder_before_parent_nav(self, main_win):
+        current_path = getattr(main_win, "current_watched_dir", None)
+        if current_path:
+            abs_cur = os.path.abspath(str(current_path))
+            if os.path.isdir(abs_cur):
+                stack = self._get_child_folder_stack()
+                norm_cur = os.path.normcase(abs_cur)
+                if not stack or os.path.normcase(stack[-1]) != norm_cur:
+                    stack.append(abs_cur)
+
+    def _browse_parent_folder_from_widget(self):
+        main_win = self.window()
+        if main_win is None:
+            return
+
+        current_path = getattr(main_win, "current_watched_dir", None)
+        if not current_path:
+            cached = getattr(main_win, "_cached_settings", None)
+            if isinstance(cached, dict):
+                current_path = cached.get("last_folder", "")
+        if not current_path:
+            current_path = load_settings(SETTINGS_FILE).get("last_folder", "")
+
+        if not current_path:
+            return
+
+        abs_current = os.path.abspath(str(current_path))
+        parent_dir = os.path.dirname(abs_current)
+
+        if not parent_dir or os.path.normcase(parent_dir) == os.path.normcase(abs_current):
+            if callable(getattr(main_win, "set_status", None)):
+                main_win.set_status("Already at root folder.")
+            return
+
+        if not os.path.isdir(parent_dir):
+            return
+
+        loader = getattr(main_win, "load_images_from_folder", None)
+        if callable(loader):
+            self._record_child_folder_before_parent_nav(main_win)
+            loader(parent_dir)
+
+    def _browse_subfolder_from_widget(self):
+        main_win = self.window()
+        if main_win is None:
+            return False
+
+        loader = getattr(main_win, "load_images_from_folder", None)
+        if not callable(loader):
+            return False
+
+        selected_set = set(getattr(self, "selected_file_paths", None) or ())
+        for item in (self.cards or ()):
+            if not isinstance(item, dict):
+                continue
+            fp = item.get("file_path")
+            if fp and fp in selected_set and os.path.isdir(fp):
+                self._get_child_folder_stack().clear()
+                loader(os.path.abspath(fp))
+                return True
+
+        for fp in selected_set:
+            if fp and os.path.isdir(fp):
+                self._get_child_folder_stack().clear()
+                loader(os.path.abspath(fp))
+                return True
+
+        stack = self._get_child_folder_stack()
+        while stack:
+            next_dir = stack.pop()
+            if next_dir and os.path.isdir(next_dir):
+                loader(next_dir)
+                return True
+
+        if callable(getattr(main_win, "set_status", None)):
+            main_win.set_status("No subfolder to open.")
+        return False
+
+    def _get_file_ops(self):
+        ops = getattr(self, "file_ops", None)
+        if ops is not None:
+            return ops
+        main_win = self.window()
+        return getattr(main_win, "file_ops", None) if main_win is not None else None
+
     def mousePressEvent(self, event):
         self._pending_click_index = -1
         self._pending_click_path = None
+
+        if event.button() == Qt.MouseButton.ExtraButton1 and not event.modifiers():
+            self._pending_click_index = -1
+            self._pending_click_path = None
+            self._drag_start_pos = None
+            self._browse_parent_folder_from_widget()
+            event.accept()
+            return
+
+        if event.button() == Qt.MouseButton.ExtraButton2 and not event.modifiers():
+            self._pending_click_index = -1
+            self._pending_click_path = None
+            self._drag_start_pos = None
+            self._browse_subfolder_from_widget()
+            event.accept()
+            return
+
+
 
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_start_pos = event.position().toPoint()
@@ -709,24 +821,29 @@ class ResponsiveGridWidget(QWidget):
 
                     img_x = x + (card_w - self.image_size) // 2
                     img_y = y + 8
+                    img_rect = QRect(img_x, img_y, self.image_size, self.image_size)
 
-                    px = self.pixmap_cache.get(file_path)
-                    try:
-                        px_valid = isinstance(px, QPixmap) and not px.isNull()
-                    except RuntimeError:
-                        px_valid = False
-                    if px_valid:
+                    folder_ctrl = getattr(main_window, "folder_view", None) if main_window is not None else None
+                    if is_folder_item(item) and folder_ctrl is not None and hasattr(folder_ctrl, "paint_folder_card_body"):
+                        folder_ctrl.paint_folder_card_body(painter, item, img_rect, is_selected, placeholder_bg)
+                    else:
+                        px = self.pixmap_cache.get(file_path)
                         try:
-                            draw_x = img_x + (self.image_size - px.width()) // 2
-                            draw_y = img_y + (self.image_size - px.height()) // 2
-                            painter.drawPixmap(draw_x, draw_y, px)
+                            px_valid = isinstance(px, QPixmap) and not px.isNull()
                         except RuntimeError:
                             px_valid = False
-                    if not px_valid:
-                        painter.fillRect(QRect(img_x, img_y, self.image_size, self.image_size), placeholder_bg)
+                        if px_valid:
+                            try:
+                                draw_x = img_x + (self.image_size - px.width()) // 2
+                                draw_y = img_y + (self.image_size - px.height()) // 2
+                                painter.drawPixmap(draw_x, draw_y, px)
+                            except RuntimeError:
+                                px_valid = False
+                        if not px_valid:
+                            painter.fillRect(img_rect, placeholder_bg)
 
-                    if has_worker_pool and not self.is_thumbnail_pending(file_path):
-                        queued_updates.append((file_path, item.get("thumb_path")))
+                        if has_worker_pool and not self.is_thumbnail_pending(file_path):
+                            queued_updates.append((file_path, item.get("thumb_path")))
 
                     badge_cursor_x = img_x + self.image_size - 6
                     badge_y = img_y + 6
@@ -918,3 +1035,99 @@ class ResponsiveGridWidget(QWidget):
             if not px.isNull():
                 total_bytes += (px.width() * px.height() * 4) + 512
         return total_bytes
+
+    def sync_selected_path(self, file_path, scroll_if_needed=False):
+        if not file_path:
+            return
+        norm_target = os.path.normcase(os.path.abspath(file_path))
+        matched_idx = None
+        for idx, item in enumerate(self.cards or ()):
+            if not isinstance(item, dict):
+                continue
+            fp = item.get("file_path")
+            if fp and os.path.normcase(os.path.abspath(fp)) == norm_target:
+                matched_idx = idx
+                file_path = fp
+                break
+
+        self.selected_file_paths = {file_path}
+        if matched_idx is not None:
+            self.last_clicked_index = matched_idx
+        self.update()
+        if scroll_if_needed:
+            self.scroll_to_selected(only_if_out_of_view=True)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Delete:
+            file_ops = self._get_file_ops()
+            if file_ops is not None and callable(getattr(file_ops, "delete_selected_files", None)):
+                main_win = self.window()
+                if main_win is not None and callable(getattr(main_win, "get_target_file_paths", None)):
+                    selected_paths = main_win.get_target_file_paths()
+                else:
+                    selected_paths = [p for p in self.selected_file_paths if p and os.path.exists(p)]
+                if selected_paths:
+                    file_ops.delete_selected_files(selected_paths)
+            event.accept()
+            return
+
+        if event.key() == Qt.Key.Key_Backspace and not event.modifiers():
+            self._browse_parent_folder_from_widget()
+            event.accept()
+            return
+
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
+            super().keyPressEvent(event)
+            return
+
+        key = event.key()
+        cols, _ = self._get_grid_metrics()
+        cols = max(1, cols)
+
+        delta_map = {
+            Qt.Key.Key_Left: -1,
+            Qt.Key.Key_Right: 1,
+            Qt.Key.Key_Up: -cols,
+            Qt.Key.Key_Down: cols,
+        }
+        delta = delta_map.get(key)
+        if delta is None or not self.cards:
+            super().keyPressEvent(event)
+            return
+
+        paths = [
+            item["file_path"]
+            for item in self.cards
+            if isinstance(item, dict) and item.get("file_path")
+        ]
+        if not paths:
+            event.accept()
+            return
+
+        if self.last_clicked_index is not None and 0 <= self.last_clicked_index < len(paths):
+            cur_idx = self.last_clicked_index
+        elif self.selected_file_paths:
+            cur_idx = next(
+                (i for i, p in enumerate(paths) if p in self.selected_file_paths),
+                0,
+            )
+        else:
+            cur_idx = 0 if delta >= 0 else len(paths) - 1
+
+        new_idx = max(0, min(len(paths) - 1, cur_idx + delta))
+        target_path = paths[new_idx]
+        target_item = self.cards[new_idx]
+
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.selected_file_paths.add(target_path)
+        else:
+            self.selected_file_paths = {target_path}
+
+        self.last_clicked_index = new_idx
+        self.update()
+        self.scroll_to_selected(only_if_out_of_view=True)
+        self.selection_changed.emit(list(self.selected_file_paths))
+        if len(self.selected_file_paths) == 1:
+            self.item_selected.emit(target_path, target_item.get("display_name", os.path.basename(target_path)))
+
+        event.accept()

@@ -17,6 +17,7 @@ from .helpers import (
 )
 from .workers import BatchConvertWorker, BatchConvertWorkerSignals, ComfyMetadataScannerTask
 
+_ARCHIVE_PAGE_EXTS = (".cbz", ".cbr")
 
 _CLEAR_DIALOG_SCROLLBAR_QSS = """
 QScrollBar,
@@ -259,13 +260,59 @@ class BatchToolsController:
     def _is_closing(self):
         return bool(getattr(self.win, "_is_closing", False))
 
+    def _is_archive_page_path(self, path):
+        """Returns True if `path` belongs to a read-only .cbz/.cbr archive view or page item."""
+        if not path:
+            return False
+        abs_p = os.path.abspath(path)
+        items_by_path = getattr(self.win, "items_by_path", None) or {}
+        item = items_by_path.get(abs_p) or items_by_path.get(path)
+        if isinstance(item, dict):
+            if bool(item.get("read_only", False)) or bool(item.get("archive_source")):
+                return True
+
+        watched = getattr(self.win, "current_watched_dir", None)
+        if watched and isinstance(watched, str) and watched.lower().endswith(_ARCHIVE_PAGE_EXTS):
+            if os.path.isfile(watched):
+                return True
+
+        for loaded in getattr(self.win, "loaded_items", None) or ():
+            if isinstance(loaded, dict) and os.path.abspath(loaded.get("file_path", "")) == abs_p:
+                if bool(loaded.get("read_only", False)) or bool(loaded.get("archive_source")):
+                    return True
+        return False
+
     def _get_selected_existing_paths(self, action_label="batch operation"):
-        """Returns selected existing file paths, or prompts the user to select an image first."""
+        """Returns writable selected file paths, excluding read-only .cbz/.cbr archive pages."""
         grid = getattr(self.win, "workspace_grid", None)
         selected_raw = list(getattr(grid, "selected_file_paths", None) or []) if grid is not None else []
-        paths = [os.path.abspath(p) for p in selected_raw if p and os.path.exists(p)]
-        if paths:
-            return paths
+
+        writable_paths = []
+        blocked_count = 0
+        seen = set()
+        for p in selected_raw:
+            if not p:
+                continue
+            abs_p = os.path.abspath(p)
+            if abs_p in seen or not os.path.exists(abs_p):
+                continue
+            seen.add(abs_p)
+            if self._is_archive_page_path(abs_p):
+                blocked_count += 1
+                continue
+            writable_paths.append(abs_p)
+
+        if writable_paths:
+            if blocked_count and hasattr(self.win, "set_status"):
+                self.win.set_status(
+                    f"Skipped {blocked_count} read-only archive page(s) (.cbz/.cbr) for {action_label}."
+                )
+            return writable_paths
+
+        if blocked_count:
+            msg = f"Blocked {action_label}: read-only archive pages (.cbz/.cbr) are not supported."
+            self.win.set_status(msg)
+            return []
 
         msg = f"Please select at least one image before running {action_label}."
         self.win.set_status(msg)

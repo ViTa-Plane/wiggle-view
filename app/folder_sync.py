@@ -60,7 +60,8 @@ class ChildFolderScanTask(QRunnable):
 
     _VALID_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'}
 
-    def __init__(self, root_folder, scan_id, existing_paths_set, include_subfolders, max_depth, signals, active_scan_getter, is_closing_getter=None):
+    def __init__(self, root_folder, scan_id, existing_paths_set, include_subfolders, max_depth, signals,
+                 active_scan_getter, is_closing_getter=None):
         super().__init__()
         self.root_folder = root_folder
         self.scan_id = scan_id
@@ -150,6 +151,10 @@ class FolderSyncController:
         self.win = win
         self.settings_file = settings_file
         self._closing = False
+        self._sync_in_progress = False
+        self._resync_requested = False
+        self._empty_read_retries = 0
+        self._max_empty_read_retries = 3
         self._cached_disk_size_str = self.format_mb(0)
         self._disk_size_scan_running = False
         self._last_disk_size_refresh_ms = 0
@@ -167,6 +172,9 @@ class FolderSyncController:
 
     def prepare_for_close(self):
         self._closing = True
+        self._sync_in_progress = False
+        self._resync_requested = False
+        self._empty_read_retries = 0
         self._disk_size_scan_running = False
         self._pending_changed_paths.clear()
         self._branch_snapshots.clear()
@@ -176,6 +184,22 @@ class FolderSyncController:
 
     def _is_closing(self):
         return self._closing or bool(getattr(self.win, "_is_closing", False))
+
+    def _can_refresh_grid(self):
+        if self._is_closing():
+            return False
+        win = getattr(self, "win", None)
+        if win is None or getattr(win, "_is_closing", False):
+            return False
+        grid = getattr(win, "workspace_grid", None)
+        if grid is None:
+            return False
+        try:
+            if hasattr(grid, "isVisible") and not grid.isVisible():
+                pass
+        except RuntimeError:
+            return False
+        return True
 
     def is_disk_cache_enabled(self):
         if not getattr(self.win, "thumb_cache_dir", None):
@@ -323,8 +347,8 @@ class FolderSyncController:
                 full_dir = os.path.abspath(os.path.join(dirpath, d))
                 if os.path.isdir(full_dir):
                     paths_to_watch.append(full_dir)
-                    if current_depth + 1 < max_depth:
-                        kept_dirs.append(d)
+                if current_depth + 1 < max_depth:
+                    kept_dirs.append(d)
             dirnames[:] = kept_dirs
 
         return paths_to_watch
@@ -332,14 +356,17 @@ class FolderSyncController:
     def sync_file_watcher_paths(self, root_folder):
         if self._is_closing():
             return
-        if not root_folder or not os.path.isdir(root_folder):
+        watched_path = root_folder
+        if watched_path and os.path.isfile(watched_path):
+            watched_path = os.path.dirname(watched_path)
+        if not watched_path or not os.path.isdir(watched_path):
             current_paths = set(self.win.file_watcher.directories())
             if current_paths:
                 self.win.file_watcher.removePaths(list(current_paths))
             self._watched_tree_signature = None
             return
 
-        abs_root = os.path.abspath(root_folder)
+        abs_root = os.path.abspath(watched_path)
         settings = load_settings(self.settings_file)
         include_subfolders = bool(settings.get("include_subfolders", False))
         max_depth = max(1, int(settings.get("subfolder_depth", 1)))
@@ -386,7 +413,22 @@ class FolderSyncController:
         self._watcher_debounce_timer.start(300)
 
     def _collect_disk_image_paths(self, changed_paths=None):
-        abs_root = os.path.abspath(self.win.current_watched_dir)
+        watched_dir = self.win.current_watched_dir
+        if watched_dir and os.path.isfile(watched_dir):
+            # When viewing an opened archive, keep its extracted page paths intact
+            # rather than scanning the parent folder and wiping the archive grid.
+            folder_view = getattr(self.win, "folder_view", None)
+            if folder_view is not None and hasattr(folder_view, "_rehydrate_missing_archive_items"):
+                self.win.loaded_items = folder_view._rehydrate_missing_archive_items(
+                    watched_dir, getattr(self.win, "loaded_items", [])
+                )
+            return {
+                os.path.abspath(item["file_path"])
+                for item in (self.win.loaded_items or ())
+                if item.get("file_path") and not (isinstance(item, dict) and item.get("is_folder"))
+            }
+
+        abs_root = os.path.abspath(watched_dir)
         settings = load_settings(self.settings_file)
         include_subfolders = bool(settings.get("include_subfolders", False))
         max_depth = max(1, int(settings.get("subfolder_depth", 1)))
@@ -408,7 +450,6 @@ class FolderSyncController:
                             except OSError:
                                 continue
                 except OSError:
-                    # Fall back to entries already captured in the directory snapshot if scandir fails.
                     for name, kind, _sz, _mt in snap[2]:
                         if kind == "F":
                             disk_files.add(os.path.abspath(os.path.join(abs_root, name)))
@@ -417,13 +458,10 @@ class FolderSyncController:
         watched_dirs = self._collect_watched_dirs(abs_root, include_subfolders, max_depth)
         watched_set = set(watched_dirs)
 
-        # Prune snapshots for directories outside the active watched depth/root
         for old_dir in list(self._branch_snapshots.keys()):
             if old_dir not in watched_set:
                 self._branch_snapshots.pop(old_dir, None)
 
-        # If we have no prior snapshot or no specific changed paths were recorded, inspect all watched_dirs
-        # using fast per-directory snapshots and only walk branches whose snapshot changed.
         targets_to_check = set()
         if not self._branch_snapshots or not changed_paths:
             targets_to_check.update(watched_dirs)
@@ -437,7 +475,6 @@ class FolderSyncController:
                         if self._is_ancestor_or_same(abs_cp, wd) or self._is_ancestor_or_same(wd, abs_cp):
                             targets_to_check.add(wd)
 
-        # Always check root itself so new/removed direct subfolders or root files are detected
         targets_to_check.add(abs_root)
 
         changed_branches = set()
@@ -453,27 +490,24 @@ class FolderSyncController:
             self.win.folder_scan_cache.pop(abs_root, None)
             self.win.folder_scan_cache.pop(self.win.current_watched_dir, None)
 
-        # If a directory's snapshot did not change (e.g., an image was only added/modified in a deeper
-        # leaf subfolder while its parent directory entries & mtime remained unchanged), keep the
-        # already-indexed files from unchanged branches without re-walking them.
         if self._branch_snapshots and changed_paths and not changed_branches:
-            return {os.path.abspath(item["file_path"]) for item in self.win.loaded_items}
+            return {os.path.abspath(item["file_path"]) for item in self.win.loaded_items if item.get("file_path")}
 
         base_parts = self._depth_split(abs_root)
         base_len = len(base_parts)
         disk_files = set()
 
-        # Walk only branches that changed (or all watched_dirs if rebuilding snapshot state)
         dirs_to_walk = watched_dirs if not self._branch_snapshots or not changed_paths else sorted(changed_branches)
         if not dirs_to_walk:
-            return {os.path.abspath(item["file_path"]) for item in self.win.loaded_items}
+            return {os.path.abspath(item["file_path"]) for item in self.win.loaded_items if item.get("file_path")}
 
-        # Preserve existing items from unchanged directories when doing incremental branch updates
         if self._branch_snapshots and changed_paths:
             unchanged_dirs = {
                 _path_key(d) for d in watched_dirs if d not in changed_branches
             }
             for item in self.win.loaded_items:
+                if not item.get("file_path"):
+                    continue
                 item_abs = os.path.abspath(item["file_path"])
                 item_parent = _path_key(os.path.dirname(item_abs))
                 if item_parent in unchanged_dirs:
@@ -523,86 +557,218 @@ class FolderSyncController:
             "is_animated_gif": False,
         }
 
+    def _invalidate_folder_preview_for_paths(self, paths):
+        folder_view = getattr(self.win, "folder_view", None)
+        if folder_view is None or not hasattr(folder_view, "_preview_cache"):
+            return
+        changed_folders = set()
+        for p in (paths or ()):
+            if not p:
+                continue
+            abs_p = os.path.abspath(p)
+            if os.path.isdir(abs_p):
+                changed_folders.add(_path_key(abs_p))
+            parent_dir = os.path.dirname(abs_p)
+            if parent_dir:
+                changed_folders.add(_path_key(parent_dir))
+        if not changed_folders:
+            return
+        for cache_key in list(folder_view._preview_cache.keys()):
+            img_p = cache_key[0] if isinstance(cache_key, tuple) and cache_key else cache_key
+            if not isinstance(img_p, str):
+                continue
+            parent_key = _path_key(os.path.dirname(img_p))
+            if parent_key in changed_folders or img_p in changed_folders:
+                folder_view._preview_cache.pop(cache_key, None)
+
+    def _force_full_layout_and_card_refresh(self, grid, prev_scroll=None, prev_selected=None, current_disk_keys=None):
+        """Forces sorting, folder card composition, path indexing, geometry calculation, and repaint."""
+        if not self._can_refresh_grid() or grid is None:
+            return
+
+        watched = getattr(self.win, "current_watched_dir", None)
+        is_archive_view = bool(watched and os.path.isfile(watched))
+
+        if not is_archive_view and hasattr(self.win, "_apply_folder_cards_if_enabled"):
+            self.win._apply_folder_cards_if_enabled()
+        if hasattr(self.win, "sort_loaded_items_quietly"):
+            self.win.sort_loaded_items_quietly()
+        if not is_archive_view and hasattr(self.win, "_apply_folder_cards_if_enabled"):
+            self.win._apply_folder_cards_if_enabled()
+        if hasattr(self.win, "rebuild_path_index"):
+            self.win.rebuild_path_index()
+
+        image_only = [
+            it for it in getattr(self.win, "loaded_items", [])
+            if not (isinstance(it, dict) and it.get("is_folder"))
+        ]
+        if watched and not is_archive_view and hasattr(self.win, "folder_scan_cache") and isinstance(self.win.folder_scan_cache, dict):
+            self.win.folder_scan_cache[watched] = list(image_only)
+            self.win.folder_scan_cache[os.path.abspath(watched)] = list(image_only)
+
+        if prev_selected is not None and hasattr(grid, "selected_file_paths"):
+            if current_disk_keys is not None:
+                grid.selected_file_paths = {
+                    p for p in prev_selected if _path_key(p) in current_disk_keys
+                }
+            else:
+                valid_keys = {_path_key(it.get("file_path", "")) for it in self.win.loaded_items if it.get("file_path")}
+                grid.selected_file_paths = {
+                    p for p in prev_selected if _path_key(p) in valid_keys
+                }
+
+        if hasattr(self.win, "needs_layout_update"):
+            self.win.needs_layout_update = False
+        if hasattr(self.win, "grid_repaint_timer") and self.win.grid_repaint_timer.isActive():
+            self.win.grid_repaint_timer.stop()
+
+        grid.set_cards(self.win.loaded_items)
+        if hasattr(grid, "updateGeometry"):
+            grid.updateGeometry()
+        if hasattr(grid, "recalc_layout"):
+            try:
+                grid.recalc_layout()
+            except Exception:
+                pass
+        grid.update()
+
+        scroll_area = getattr(self.win, "scroll_area", None)
+        if scroll_area is not None and scroll_area.viewport() is not None:
+            scroll_area.viewport().update()
+
+        if prev_scroll is not None and scroll_area is not None:
+            v_bar = scroll_area.verticalScrollBar()
+            QTimer.singleShot(0, lambda pos=prev_scroll: v_bar.setValue(pos))
+
+        if hasattr(self.win, "_sync_viewer_items_order"):
+            self.win._sync_viewer_items_order()
+
+    def _refresh_grid_with_folder_cards(self, prev_scroll=None, prev_selected=None, current_disk_keys=None):
+        if not self._can_refresh_grid():
+            return
+        grid = getattr(self.win, "workspace_grid", None)
+        if grid is None:
+            return
+        self._force_full_layout_and_card_refresh(
+            grid,
+            prev_scroll=prev_scroll,
+            prev_selected=prev_selected,
+            current_disk_keys=current_disk_keys,
+        )
+
     def perform_smooth_folder_sync(self):
-        if self._is_closing():
+        if not self._can_refresh_grid():
             return
         if not self.win.current_watched_dir or not os.path.exists(self.win.current_watched_dir):
             return
 
+        if self._sync_in_progress:
+            self._resync_requested = True
+            return
+
+        self._sync_in_progress = True
         try:
-            pending_changes = set(self._pending_changed_paths)
-            self._pending_changed_paths.clear()
+            while not self._is_closing():
+                self._resync_requested = False
+                if not self._can_refresh_grid():
+                    break
+                if not self.win.current_watched_dir or not os.path.exists(self.win.current_watched_dir):
+                    break
 
-            self.sync_file_watcher_paths(self.win.current_watched_dir)
+                pending_changes = set(self._pending_changed_paths)
+                self._pending_changed_paths.clear()
 
-            current_disk_files = self._collect_disk_image_paths(changed_paths=pending_changes)
-            current_disk_keys = {_path_key(p) for p in current_disk_files}
-            disk_by_key = {_path_key(p): os.path.abspath(p) for p in current_disk_files}
+                self.sync_file_watcher_paths(self.win.current_watched_dir)
 
-            loaded_by_key = {_path_key(item["file_path"]): item for item in self.win.loaded_items}
-            loaded_keys = set(loaded_by_key.keys())
+                current_disk_files = self._collect_disk_image_paths(changed_paths=pending_changes)
 
-            if current_disk_keys == loaded_keys:
-                if getattr(self.win, "loaded_items", None):
-                    prev_selected = set(getattr(self.win.workspace_grid, "selected_file_paths", set()))
-                    self.win.sort_loaded_items_quietly()
-                    self.win.workspace_grid.set_cards(self.win.loaded_items)
-                    if hasattr(self.win.workspace_grid, "selected_file_paths"):
-                        self.win.workspace_grid.selected_file_paths = {
-                            p for p in prev_selected if _path_key(p) in current_disk_keys
-                        }
-                    self.win.workspace_grid.update()
-                return
+                existing_image_count = sum(
+                    1 for it in (self.win.loaded_items or ())
+                    if not (isinstance(it, dict) and it.get("is_folder"))
+                )
+                if (
+                    not current_disk_files
+                    and existing_image_count > 0
+                    and os.path.exists(self.win.current_watched_dir)
+                ):
+                    self._pending_changed_paths.update(pending_changes)
+                    if self._empty_read_retries < self._max_empty_read_retries:
+                        self._empty_read_retries += 1
+                        if self._watcher_debounce_timer is not None:
+                            self._watcher_debounce_timer.start(200)
+                    else:
+                        self._empty_read_retries = 0
+                        grid = getattr(self.win, "workspace_grid", None)
+                        self._force_full_layout_and_card_refresh(grid)
+                    break
 
-            removed_keys = loaded_keys - current_disk_keys
-            added_keys = sorted(current_disk_keys - loaded_keys)
+                self._empty_read_retries = 0
 
-            v_bar = self.win.scroll_area.verticalScrollBar()
-            prev_scroll = v_bar.value()
-            prev_selected = set(getattr(self.win.workspace_grid, "selected_file_paths", set()))
+                current_disk_keys = {_path_key(p) for p in current_disk_files}
+                disk_by_key = {_path_key(p): os.path.abspath(p) for p in current_disk_files}
 
-            removed_paths = set()
-            if removed_keys:
-                removed_paths = {os.path.abspath(loaded_by_key[k]["file_path"]) for k in removed_keys}
-                self.win.loaded_items = [
-                    item for item in self.win.loaded_items
-                    if _path_key(item["file_path"]) not in removed_keys
-                ]
-                for rp in removed_paths:
-                    if hasattr(self.win.workspace_grid, "pixmap_cache"):
-                        self.win.workspace_grid.pixmap_cache.pop(rp, None)
-
-            new_items = []
-            added_paths = []
-            for ak in added_keys:
-                added_path = disk_by_key[ak]
-                added_paths.append(added_path)
-                new_items.append(self._build_external_item(added_path))
-
-            if new_items:
-                self.win.loaded_items.extend(new_items)
-
-            self.win.rebuild_path_index()
-            if removed_paths or added_paths:
-                self.win.sort_loaded_items_quietly()
-
-            if self.win.current_watched_dir in self.win.folder_scan_cache:
-                self.win.folder_scan_cache[self.win.current_watched_dir] = list(self.win.loaded_items)
-
-            self.win.workspace_grid.set_cards(self.win.loaded_items)
-            if hasattr(self.win.workspace_grid, "selected_file_paths"):
-                self.win.workspace_grid.selected_file_paths = {
-                    p for p in prev_selected if _path_key(p) in current_disk_keys
+                loaded_by_key = {
+                    _path_key(item["file_path"]): item
+                    for item in self.win.loaded_items
+                    if item.get("file_path") and not (isinstance(item, dict) and item.get("is_folder"))
                 }
+                loaded_keys = set(loaded_by_key.keys())
 
-            self.win.workspace_grid.update()
-            QTimer.singleShot(0, lambda pos=prev_scroll: v_bar.setValue(pos))
+                v_bar = self.win.scroll_area.verticalScrollBar()
+                prev_scroll = v_bar.value()
+                prev_selected = set(getattr(self.win.workspace_grid, "selected_file_paths", set()))
 
-            for item in new_items:
-                if not self.win.workspace_grid.has_cached_pixmap(item["file_path"]):
-                    self.win.start_thumbnail_task(item["file_path"], self.win.scan_id)
+                if current_disk_keys == loaded_keys:
+                    self._invalidate_folder_preview_for_paths(pending_changes)
+                    if getattr(self.win, "loaded_items", None) or hasattr(self.win, "_apply_folder_cards_if_enabled"):
+                        self._refresh_grid_with_folder_cards(
+                            prev_scroll=prev_scroll,
+                            prev_selected=prev_selected,
+                            current_disk_keys=current_disk_keys,
+                        )
+                else:
+                    removed_keys = loaded_keys - current_disk_keys
+                    added_keys = sorted(current_disk_keys - loaded_keys)
+
+                    removed_paths = set()
+                    if removed_keys:
+                        removed_paths = {os.path.abspath(loaded_by_key[k]["file_path"]) for k in removed_keys}
+                        self.win.loaded_items = [
+                            item for item in self.win.loaded_items
+                            if not item.get("file_path") or _path_key(item["file_path"]) not in removed_keys
+                        ]
+                        for rp in removed_paths:
+                            if hasattr(self.win.workspace_grid, "pixmap_cache"):
+                                self.win.workspace_grid.pixmap_cache.pop(rp, None)
+
+                    new_items = []
+                    added_paths = []
+                    for ak in added_keys:
+                        added_path = disk_by_key[ak]
+                        added_paths.append(added_path)
+                        new_items.append(self._build_external_item(added_path))
+
+                    if new_items:
+                        self.win.loaded_items.extend(new_items)
+
+                    self._invalidate_folder_preview_for_paths(pending_changes | removed_paths | set(added_paths))
+                    self._refresh_grid_with_folder_cards(
+                        prev_scroll=prev_scroll,
+                        prev_selected=prev_selected,
+                        current_disk_keys=current_disk_keys,
+                    )
+
+                    for item in new_items:
+                        if not self.win.workspace_grid.has_cached_pixmap(item["file_path"]):
+                            self.win.start_thumbnail_task(item["file_path"], self.win.scan_id)
+
+                if not self._resync_requested:
+                    break
         except Exception as e:
             print(f"Error during smooth folder sync: {e}")
+        finally:
+            self._sync_in_progress = False
+            self._resync_requested = False
 
     def toggle_subfolder_scan(self):
         if self._is_closing():
@@ -634,7 +800,7 @@ class FolderSyncController:
             max_depth = max(1, int(settings.get("subfolder_depth", 1)))
             QTimer.singleShot(25, lambda fp=self.win.current_watched_dir: self.sync_file_watcher_paths(fp))
             existing_paths = (
-                {os.path.abspath(item["file_path"]) for item in self.win.loaded_items}
+                {os.path.abspath(item["file_path"]) for item in self.win.loaded_items if item.get("file_path")}
                 if new_state else set()
             )
             task = ChildFolderScanTask(
@@ -652,14 +818,18 @@ class FolderSyncController:
             self.win.set_footer_status(self.win.build_full_gallery_status())
 
     def on_subfolder_scan_ready(self, scan_id, root_folder, new_items, disk_files):
-        if self._is_closing():
+        if not self._can_refresh_grid():
             return
         if scan_id != self.win.scan_id:
             return
         if not self.win.current_watched_dir or os.path.abspath(self.win.current_watched_dir) != root_folder:
             return
 
-        loaded_map = {_path_key(item["file_path"]): item for item in self.win.loaded_items}
+        loaded_map = {
+            _path_key(item["file_path"]): item
+            for item in self.win.loaded_items
+            if item.get("file_path") and not (isinstance(item, dict) and item.get("is_folder"))
+        }
         loaded_keys = set(loaded_map.keys())
         disk_keys = {_path_key(p) for p in disk_files}
         removed_keys = loaded_keys - disk_keys
@@ -676,18 +846,20 @@ class FolderSyncController:
             removed_paths = {os.path.abspath(loaded_map[k]["file_path"]) for k in removed_keys}
             self.win.loaded_items = [
                 item for item in self.win.loaded_items
-                if _path_key(item["file_path"]) not in removed_keys
+                if not item.get("file_path") or _path_key(item["file_path"]) not in removed_keys
             ]
             for rp in removed_paths:
                 if hasattr(self.win.workspace_grid, "pixmap_cache"):
                     self.win.workspace_grid.pixmap_cache.pop(rp, None)
 
         if new_items:
-            existing_keys = {_path_key(item["file_path"]) for item in self.win.loaded_items}
+            existing_keys = {_path_key(item["file_path"]) for item in self.win.loaded_items if item.get("file_path")}
             for item in new_items:
                 if _path_key(item["file_path"]) not in existing_keys:
                     self.win.loaded_items.append(item)
 
+        if hasattr(self.win, "_apply_folder_cards_if_enabled"):
+            self.win._apply_folder_cards_if_enabled()
         self.win.rebuild_path_index()
         self.win.sort_loaded_items_quietly()
 
@@ -695,8 +867,9 @@ class FolderSyncController:
             max_px = getattr(self.win.workspace_grid, "_MAX_PIXMAP_CACHE_ITEMS", 2000)
             self.win.workspace_grid.clear_cache_if_needed(max_allowed=max_px)
 
+        image_only = [it for it in self.win.loaded_items if not (isinstance(it, dict) and it.get("is_folder"))]
         if self.win.current_watched_dir in self.win.folder_scan_cache:
-            self.win.folder_scan_cache[self.win.current_watched_dir] = list(self.win.loaded_items)
+            self.win.folder_scan_cache[self.win.current_watched_dir] = list(image_only)
 
         self._force_grid_refresh_and_thumbnails(
             scan_id,
@@ -706,12 +879,17 @@ class FolderSyncController:
         )
 
     def _force_grid_refresh_and_thumbnails(self, scan_id, prev_scroll=None, prev_selected=None, disk_files=None):
-        if self._is_closing():
+        if not self._can_refresh_grid():
+            return
+        if scan_id != self.win.scan_id:
             return
         self.win.needs_layout_update = False
         self.win.grid_repaint_timer.stop()
         self.win.sort_loaded_items_quietly()
-        if prev_selected is not None and disk_files is not None and hasattr(self.win.workspace_grid, "selected_file_paths"):
+        if hasattr(self.win, "_apply_folder_cards_if_enabled"):
+            self.win._apply_folder_cards_if_enabled()
+        if prev_selected is not None and disk_files is not None and hasattr(self.win.workspace_grid,
+                                                                            "selected_file_paths"):
             disk_keys = {_path_key(p) for p in disk_files}
             self.win.workspace_grid.selected_file_paths = {
                 p for p in prev_selected if _path_key(p) in disk_keys
@@ -724,13 +902,13 @@ class FolderSyncController:
             v_bar = self.win.scroll_area.verticalScrollBar()
             QTimer.singleShot(0, lambda pos=prev_scroll: v_bar.setValue(pos))
 
-        # Preserve already-cached items in the progress baseline so Processed / Left
-        # reflects the full scanned gallery rather than only newly queued uncached tasks.
         total_items = len(self.win.loaded_items)
         queued = 0
         skipped_uncached = 0
         max_queued = getattr(self.win, "_MAX_CHILD_SCAN_THUMB_TASKS", 512)
         for item in self.win.loaded_items:
+            if isinstance(item, dict) and item.get("is_folder"):
+                continue
             if not self.win.workspace_grid.has_cached_pixmap(item["file_path"]):
                 if queued < max_queued:
                     self.win.start_thumbnail_task(item["file_path"], scan_id)
@@ -738,13 +916,10 @@ class FolderSyncController:
                 else:
                     skipped_uncached += 1
 
-        # Track total scanned items as the target and count already-cached items as ready,
-        # capped to total_items so Processed + Left stays consistent even when queued tasks are capped.
         already_cached = max(0, total_items - (queued + skipped_uncached))
         self.win.total_thumbs_to_generate = total_items
         self.win.thumbs_ready_count = min(total_items, already_cached)
 
-        # Pass a list snapshot to background scanners
         items_snapshot = list(self.win.loaded_items)
 
         comfy_task = ComfyMetadataScannerTask(
@@ -770,17 +945,20 @@ class FolderSyncController:
 
         cap_notes = []
         if skipped_uncached > 0:
-            cap_notes.append(f"thumbnail queue cap ({max_queued}/{max_queued + skipped_uncached} uncached; {skipped_uncached} deferred)")
+            cap_notes.append(
+                f"thumbnail queue cap ({max_queued}/{max_queued + skipped_uncached} uncached; {skipped_uncached} deferred)")
         if hasattr(self.win.workspace_grid, "pixmap_cache"):
             max_px = getattr(self.win.workspace_grid, "_MAX_PIXMAP_CACHE_ITEMS", 2000)
             if len(self.win.loaded_items) > max_px:
                 cap_notes.append(f"RAM pixmap cache cap ({max_px} items)")
-        if hasattr(self.win, "file_watcher") and len(self.win.file_watcher.directories()) >= getattr(self.win, "_MAX_WATCHED_DIRS", 256):
-            cap_notes.append(f"folder watcher cap ({getattr(self.win, '_MAX_WATCHED_DIRS', 256)} dirs)")
+        if hasattr(self.win, "file_watcher") and len(self.win.file_watcher.directories()) >= getattr(self.win,
+                                                                                                    "_MAX_WATCHED_DIRS",
+                                                                                                    256):
+            cap_notes.append(f"folder watcher cap ({getattr(self, '_MAX_WATCHED_DIRS', 256)} dirs)")
 
         if cap_notes:
             self.win.set_status(
                 f"Child scan updated {len(self.win.loaded_items)} items — Cap protection active: {'; '.join(cap_notes)}",
                 log=True,
             )
-            self.win.set_footer_status(self.win.build_full_gallery_status())
+        self.win.set_footer_status(self.win.build_full_gallery_status())

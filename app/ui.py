@@ -12,13 +12,15 @@ import zlib
 from collections import OrderedDict
 from PIL import Image
 
+
+
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QFrame, QGraphicsDropShadowEffect, QFileDialog, QScrollArea, QSplitter, QDialog,
     QTextEdit, QApplication
 )
 from PySide6.QtCore import Qt, QEvent, QThreadPool, QTimer, QRunnable, Signal, QObject, QFileSystemWatcher
-from PySide6.QtGui import QColor, QImageReader, QGuiApplication, QShortcut, QKeySequence, QIcon
+from PySide6.QtGui import QColor, QImageReader, QGuiApplication, QShortcut, QKeySequence, QIcon, QKeyEvent
 
 from .img_viewer import ImageViewerWindow, DetachedImageViewerWindow
 
@@ -37,6 +39,8 @@ from .helpers import (
 from .file_ops import FileOperationsController
 from .batch_tools import BatchToolsController
 from .folder_sync import FolderSyncController
+
+from .folder_view import FolderGridController, is_folder_item, is_show_folders_enabled, _calculate_folder_size_bytes
 
 try:
     from .sqlite_thumb_cache import ThumbnailSQLiteCache
@@ -101,6 +105,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
         self.file_ops = FileOperationsController(self, SETTINGS_FILE)
         self.batch_tools = BatchToolsController(self)
         self.folder_sync = FolderSyncController(self, SETTINGS_FILE)
+        self.folder_view = FolderGridController(self, SETTINGS_FILE)
 
         self.thumbnail_signals = ThumbnailSignalEmitter()
         self.thumbnail_signals.thumbnail_ready.connect(self.on_thumbnail_ready)
@@ -116,7 +121,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
         self.debug_mode = bool(self._cached_settings.get("debug_mode", False))
         self._cached_encrypt_thumbnail_cache = encrypt_thumbs
 
-        self.thumb_cache_dir = os.path.join(tempfile.gettempdir(), "pyqt_slate_thumbnail_cache")
+        self.thumb_cache_dir = self._resolve_thumb_cache_dir(self._cached_settings)
         os.makedirs(self.thumb_cache_dir, exist_ok=True)
         self.thumb_db_cache = ThumbnailSQLiteCache.get_shared(
             self.thumb_cache_dir,
@@ -201,7 +206,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
         self.crash_log_path = getattr(_CRASH_REPORTER, "log_path", None)
         if self.crash_log_path and self.debug_mode:
             print(f"Crash report log: {self.crash_log_path}")
-        QTimer.singleShot(120, self.center_current_folder_in_tree)
+        QTimer.singleShot(1000, self.center_current_folder_in_tree)
 
     def _is_shutting_down(self):
         return bool(self._is_closing)
@@ -211,7 +216,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
         base_dir = os.path.dirname(os.path.abspath(__file__))
         candidate_paths = [
             os.path.join(base_dir, "..", "assets", "icon.ico"),
-            os.path.join(base_dir,"icon.ico"),
+            os.path.join(base_dir, "icon.ico"),
         ]
         for path in candidate_paths:
             norm = os.path.abspath(path)
@@ -231,6 +236,15 @@ class MainWindow(QMainWindow, WindowDragHandler):
         if app is not None:
             return app.windowIcon()
         return QIcon()
+
+    @staticmethod
+    def _resolve_thumb_cache_dir(settings=None):
+        default_dir = os.path.join(tempfile.gettempdir(), "pyqt_slate_thumbnail_cache")
+        data = settings if isinstance(settings, dict) else {}
+        raw_dbase = str(data.get("dbase_folder", "") or "").strip()
+        if raw_dbase:
+            return os.path.abspath(os.path.normpath(raw_dbase))
+        return default_dir
 
     def _refresh_cached_settings(self, settings=None):
         data = dict(settings) if isinstance(settings, dict) else load_settings(SETTINGS_FILE)
@@ -293,6 +307,61 @@ class MainWindow(QMainWindow, WindowDragHandler):
             return -1
         return self.scan_id
 
+    def _apply_folder_cards_if_enabled(self):
+        """Ensures direct subfolder cards stay prepended when 'show_folders' is active."""
+        if not hasattr(self, "folder_view") or self.folder_view is None:
+            return
+        if not self.current_watched_dir or not os.path.isdir(self.current_watched_dir):
+            return
+        if not is_show_folders_enabled(settings=self._cached_settings, settings_file=SETTINGS_FILE):
+            return
+
+        existing_folders = [it for it in self.loaded_items if is_folder_item(it)]
+        images_only = [it for it in self.loaded_items if not is_folder_item(it)]
+
+        folder_map = {
+            normalize_path(it.get("file_path")): it
+            for it in existing_folders
+            if it.get("file_path")
+        }
+        rebuilt = self.folder_view.build_combined_grid_items(
+            self.current_watched_dir, images_only, self._cached_settings
+        )
+        merged = []
+        for it in rebuilt:
+            if is_folder_item(it):
+                norm_fp = normalize_path(it.get("file_path"))
+                prev = folder_map.get(norm_fp)
+                if not it.get("preview_images") and hasattr(self.folder_view, "_collect_folder_preview_images") and os.path.isdir(norm_fp):
+                    it["preview_images"] = self.folder_view._collect_folder_preview_images(norm_fp)
+                elif prev is not None and not it.get("preview_images") and prev.get("preview_images"):
+                    it["preview_images"] = list(prev["preview_images"])
+            merged.append(it)
+        self.loaded_items = merged
+        self.rebuild_path_index()
+
+    def _post_sync_reapply_folder_cards(self, expected_scan_id, expected_dir):
+        """Re-applies subfolder cards after perform_smooth_folder_sync on a cached folder load."""
+        if self._is_closing or not _qt_alive(self):
+            return
+        if expected_scan_id != self.scan_id:
+            return
+        if not expected_dir or normalize_path(self.current_watched_dir) != normalize_path(expected_dir):
+            return
+        if not is_show_folders_enabled(settings=self._cached_settings, settings_file=SETTINGS_FILE):
+            return
+
+        has_folders = any(is_folder_item(it) for it in (self.loaded_items or ()))
+        grid = getattr(self, "workspace_grid", None)
+        grid_has_folders = any(is_folder_item(it) for it in (getattr(grid, "cards", None) or ()))
+
+        if not has_folders or not grid_has_folders:
+            self.sort_loaded_items_quietly()
+            self._apply_folder_cards_if_enabled()
+            if _qt_alive(grid):
+                grid.set_cards(self.loaded_items)
+                grid.update()
+
     def _schedule_grid_repaint(self, relayout=False):
         if self._is_closing or not _qt_alive(self):
             return
@@ -311,6 +380,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
         if self.needs_layout_update:
             self.needs_layout_update = False
             self.sort_loaded_items_quietly()
+            self._apply_folder_cards_if_enabled()
             grid.set_cards(self.loaded_items)
         else:
             grid.update()
@@ -728,13 +798,21 @@ class MainWindow(QMainWindow, WindowDragHandler):
 
         if folder_path in self.folder_scan_cache:
             self.folder_scan_cache.move_to_end(folder_path)
-            self.loaded_items = list(self.folder_scan_cache[folder_path])
-            self.rebuild_path_index()
+            cached_images = [it for it in list(self.folder_scan_cache[folder_path]) if not is_folder_item(it)]
+            self.folder_scan_cache[folder_path] = list(cached_images)
+            self.loaded_items = list(cached_images)
             self.sort_loaded_items_quietly()
+            if hasattr(self, "folder_view") and self.folder_view is not None:
+                self.loaded_items = self.folder_view.build_combined_grid_items(
+                    folder_path, self.loaded_items, self._cached_settings
+                )
+            self.rebuild_path_index()
             if _qt_alive(grid):
                 grid.set_cards(self.loaded_items)
 
             for item in self.loaded_items:
+                if is_folder_item(item):
+                    continue
                 fp = item["file_path"]
                 already_pending = (
                     grid.is_thumbnail_pending(fp)
@@ -745,8 +823,11 @@ class MainWindow(QMainWindow, WindowDragHandler):
                     self.total_thumbs_to_generate += 1
                     self.start_thumbnail_task(fp, current_scan_id)
 
-            self.set_status(f"Ready (Cached) \u2014 Total images: {len(self.loaded_items)}")
+            image_count = sum(1 for it in self.loaded_items if not is_folder_item(it))
+            self.set_status(f"Ready (Cached) \u2014 Total images: {image_count}")
             QTimer.singleShot(30, self.folder_sync.perform_smooth_folder_sync)
+            QTimer.singleShot(120, lambda sid=current_scan_id, fp=folder_path: self._post_sync_reapply_folder_cards(sid, fp))
+            QTimer.singleShot(140, self._flush_grid_repaint)
             return
 
         self.loaded_items.clear()
@@ -762,7 +843,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
             inspector = getattr(sidebar, "inspector_label", None)
             if _qt_alive(inspector):
                 inspector.setText(
-                    f"Inspector Properties:\n\n\u2022 Folder: {os.path.basename(folder_path)}\n\u2022 Scanning..."
+                    f"Inspector Properties:\n\n\u2022 Folder: {os.path.basename(folder_path)}"
                 )
 
         scanner_task = FolderScannerTask(
@@ -795,6 +876,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
                 self.start_thumbnail_task(file_path, scan_id)
 
         self.sort_loaded_items_quietly()
+        self._apply_folder_cards_if_enabled()
         if len(self.loaded_items) == len(batch):
             self.needs_layout_update = False
             if _qt_alive(grid):
@@ -809,20 +891,30 @@ class MainWindow(QMainWindow, WindowDragHandler):
         grid = getattr(self, "workspace_grid", None)
         self._sync_sort_state_from_settings()
         if total_count == 0:
+            self._apply_folder_cards_if_enabled()
             if _qt_alive(grid):
                 grid.set_cards(self.loaded_items)
             self.set_status("No images found in folder")
         else:
             self.sort_loaded_items_quietly()
+            self._apply_folder_cards_if_enabled()
             self.needs_layout_update = False
             if _qt_alive(grid):
                 grid.set_cards(self.loaded_items)
             self.set_status(f"Ready \u2014 Total images in gallery: {total_count}")
 
         if self.current_watched_dir:
-            self.folder_scan_cache[self.current_watched_dir] = list(self.loaded_items)
+            image_only = [it for it in self.loaded_items if not is_folder_item(it)]
+            self.folder_scan_cache[self.current_watched_dir] = list(image_only)
             if len(self.folder_scan_cache) > self._MAX_FOLDER_CACHE:
                 self.folder_scan_cache.popitem(last=False)
+            if hasattr(self, "folder_view") and self.folder_view is not None:
+                self.loaded_items = self.folder_view.build_combined_grid_items(
+                    self.current_watched_dir, image_only, self._cached_settings
+                )
+                self.rebuild_path_index()
+                if _qt_alive(grid):
+                    grid.set_cards(self.loaded_items)
 
         items_snapshot = list(self.loaded_items)
 
@@ -932,8 +1024,9 @@ class MainWindow(QMainWindow, WindowDragHandler):
                 f"| RAM Cache: {cache_count}/{max_cache} items ({cache_size_str}){disk_suffix}"
             )
         else:
+            image_total = sum(1 for it in self.loaded_items if not is_folder_item(it))
             base_msg = (
-                f"Ready \u2014 Total images in gallery: {len(self.loaded_items)} "
+                f"Ready \u2014 Total images in gallery: {image_total} "
                 f"| RAM Cache: {cache_count} items ({cache_size_str}){disk_suffix}"
             )
 
@@ -952,6 +1045,13 @@ class MainWindow(QMainWindow, WindowDragHandler):
             return
         filename = os.path.basename(file_path)
         item_info = self.items_by_path.get(file_path)
+        if is_folder_item(item_info) or os.path.isdir(file_path):
+            self._update_inspector_for_item(item_info)
+            if _qt_alive(getattr(self, "status_label", None)):
+                self.status_label.setText(f"Status: Selected folder: {filename}")
+            if isinstance(item_info, dict):
+                self._update_inspector_for_item(item_info)
+            return
         size_str = format_file_size(item_info.get("size", 0)) if item_info else "Unknown size"
 
         detailed_status = f"Selected: {filename} | Size: {size_str}"
@@ -979,6 +1079,40 @@ class MainWindow(QMainWindow, WindowDragHandler):
                 comfy_view.setPlainText("Loading ComfyUI workflow...")
 
         self._dispatch_metadata_task(file_path, filename, size_str)
+
+    def _update_inspector_for_item(self, item: dict):
+        inspector = getattr(getattr(self, "right_sidebar", None), "inspector_label", None)
+        if not _qt_alive(inspector) or not isinstance(item, dict):
+            return
+
+        file_path = item.get("file_path") or ""
+        abs_path = os.path.abspath(file_path) if file_path else ""
+
+        if abs_path and os.path.isdir(abs_path):
+            folder_bytes = _calculate_folder_size_bytes(abs_path)
+            size_str = format_file_size(folder_bytes)
+            inspector.setText(
+                f"Inspector Properties:\n\n"
+                f"• Type: Folder\n"
+                f"• Size: {size_str}\n"
+                f"• Path: {abs_path}"
+            )
+            return
+
+        ext = os.path.splitext(abs_path)[1].lower()
+        if ext in (".cbz", ".cbr"):
+            try:
+                raw_size = item.get("size")
+                file_bytes = int(raw_size) if raw_size else os.path.getsize(abs_path)
+            except OSError:
+                file_bytes = 0
+            archive_type = "CBZ Archive (.cbz)" if ext == ".cbz" else "CBR Archive (.cbr)"
+            inspector.setText(
+                f"Inspector Properties:\n\n"
+                f"• Type: {archive_type}\n"
+                f"• Size: {format_file_size(file_bytes)}\n"
+                f"• Path: {abs_path}"
+            )
 
     def _dispatch_metadata_task(self, file_path, filename, size_str):
         if self._is_closing or not _qt_alive(self):
@@ -1112,14 +1246,21 @@ class MainWindow(QMainWindow, WindowDragHandler):
     def open_image_viewer(self, file_path):
         if self._is_closing or not _qt_alive(self):
             return
+        if hasattr(self, "folder_view") and self.folder_view.handle_item_double_clicked(file_path):
+            return
         if file_path and os.path.isfile(file_path):
             file_path = os.path.abspath(file_path)
             self._ensure_item_in_gallery(file_path)
 
-        # If a folder scan is still running, prioritize thumbnail generation for this image
-        # and ensure it is present in loaded_items immediately.
+        grid = getattr(self, "workspace_grid", None)
         if file_path and os.path.isfile(file_path):
-            self.start_thumbnail_task(file_path, self.scan_id)
+            already_pending = (
+                grid.is_thumbnail_pending(file_path)
+                if (_qt_alive(grid) and hasattr(grid, "is_thumbnail_pending"))
+                else (grid.has_cached_pixmap(file_path) if _qt_alive(grid) else False)
+            )
+            if not already_pending:
+                self.start_thumbnail_task(file_path, self.scan_id)
 
         modifiers = QGuiApplication.keyboardModifiers()
         if modifiers & Qt.KeyboardModifier.AltModifier:
@@ -1179,14 +1320,25 @@ class MainWindow(QMainWindow, WindowDragHandler):
         self._sync_sort_state_from_settings()
         criteria = self.current_sort_criteria
         is_rev = bool(self.sort_reverse)
+
+        folder_items = [it for it in self.loaded_items if is_folder_item(it)]
+        image_items = [it for it in self.loaded_items if not is_folder_item(it)]
+
         if criteria == "name":
-            self.loaded_items.sort(key=self._item_name_sort_key, reverse=is_rev)
+            image_items.sort(key=self._item_name_sort_key, reverse=is_rev)
+            folder_items.sort(key=self._item_name_sort_key, reverse=is_rev)
         elif criteria == "date":
-            self.loaded_items.sort(key=lambda x: x.get("mtime", 0), reverse=not is_rev)
+            image_items.sort(key=lambda x: x.get("mtime", 0), reverse=not is_rev)
+            folder_items.sort(key=lambda x: x.get("mtime", 0), reverse=not is_rev)
         elif criteria == "size":
-            self.loaded_items.sort(key=lambda x: x.get("size", 0), reverse=not is_rev)
+            image_items.sort(key=lambda x: x.get("size", 0), reverse=not is_rev)
+            folder_items.sort(key=self._item_name_sort_key, reverse=is_rev)
         elif criteria == "type":
-            self.loaded_items.sort(key=self._item_type_sort_key, reverse=is_rev)
+            image_items.sort(key=self._item_type_sort_key, reverse=is_rev)
+            folder_items.sort(key=self._item_name_sort_key, reverse=is_rev)
+
+        show_folders = is_show_folders_enabled(settings=self._cached_settings, settings_file=SETTINGS_FILE)
+        self.loaded_items = (folder_items + image_items) if show_folders else image_items
 
     def _sync_viewer_items_order(self):
         """Keeps any open viewer's item list and current_index aligned with self.loaded_items."""
@@ -1209,7 +1361,10 @@ class MainWindow(QMainWindow, WindowDragHandler):
                     pass
 
     def apply_sorting(self):
-        if self._is_closing or not _qt_alive(self) or not self.loaded_items:
+        if self._is_closing or not _qt_alive(self):
+            return
+        show_folders = is_show_folders_enabled(settings=self._cached_settings, settings_file=SETTINGS_FILE)
+        if not self.loaded_items and not show_folders:
             return
 
         self._sync_sort_state_from_settings()
@@ -1217,20 +1372,20 @@ class MainWindow(QMainWindow, WindowDragHandler):
         is_rev = bool(self.sort_reverse)
 
         if criteria == "name":
-            self.loaded_items.sort(key=self._item_name_sort_key, reverse=is_rev)
             self.set_status(f"Sorted by Name ({'Z-A' if is_rev else 'A-Z'})")
         elif criteria == "date":
-            self.loaded_items.sort(key=lambda x: x.get("mtime", 0), reverse=not is_rev)
             self.set_status(f"Sorted by Date ({'Oldest first' if is_rev else 'Newest first'})")
         elif criteria == "size":
-            self.loaded_items.sort(key=lambda x: x.get("size", 0), reverse=not is_rev)
             self.set_status(f"Sorted by Size ({'Smallest first' if is_rev else 'Largest first'})")
         elif criteria == "type":
-            self.loaded_items.sort(key=self._item_type_sort_key, reverse=is_rev)
             self.set_status(f"Sorted by File Type ({'Z-A' if is_rev else 'A-Z'})")
 
+        self.sort_loaded_items_quietly()
+        self._apply_folder_cards_if_enabled()
+
+        image_only = [it for it in self.loaded_items if not is_folder_item(it)]
         if self.current_watched_dir and self.current_watched_dir in self.folder_scan_cache:
-            self.folder_scan_cache[self.current_watched_dir] = list(self.loaded_items)
+            self.folder_scan_cache[self.current_watched_dir] = list(image_only)
 
         grid = getattr(self, "workspace_grid", None)
         if _qt_alive(grid):
@@ -1258,7 +1413,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
             return
         safe_paths = list(selected_paths or ())
         count = len(safe_paths)
-        total = len(self.loaded_items)
+        total = sum(1 for it in self.loaded_items if not is_folder_item(it))
         sidebar = getattr(self, "right_sidebar", None)
 
         if count == 0:
@@ -1389,18 +1544,22 @@ class MainWindow(QMainWindow, WindowDragHandler):
         if selected:
             selected_set = {os.path.abspath(p) for p in selected if p}
             for item in self.loaded_items:
+                if is_folder_item(item):
+                    continue
                 fp = item.get("file_path")
                 if fp and os.path.abspath(fp) in selected_set and os.path.exists(fp):
                     target_path = fp
                     break
             if not target_path:
                 for p in selected:
-                    if p and os.path.exists(p):
+                    if p and os.path.isfile(p):
                         target_path = p
                         break
 
         if not target_path:
             for item in self.loaded_items:
+                if is_folder_item(item):
+                    continue
                 fp = item.get("file_path")
                 if fp and os.path.exists(fp):
                     target_path = fp
@@ -1468,6 +1627,10 @@ class MainWindow(QMainWindow, WindowDragHandler):
             self.thread_pool.start(CacheCleanupTask(self.thumb_cache_dir))
 
             self.folder_scan_cache.clear()
+            if hasattr(self, "folder_view") and self.folder_view is not None:
+                self.folder_view.clear_cache()
+                if self.current_watched_dir and os.path.isdir(self.current_watched_dir):
+                    self.folder_view.refresh_current_folder()
             if self.current_watched_dir and os.path.isdir(self.current_watched_dir):
                 self.folder_sync.sync_file_watcher_paths(self.current_watched_dir)
                 self.folder_sync.perform_smooth_folder_sync()
@@ -1597,6 +1760,12 @@ class MainWindow(QMainWindow, WindowDragHandler):
                             viewer.close()
                     except RuntimeError:
                         pass
+
+        if hasattr(self, "folder_view") and self.folder_view is not None:
+            try:
+                self.folder_view.clear_cache()
+            except Exception:
+                pass
 
         if hasattr(self, "thumb_db_cache") and self.thumb_db_cache is not None:
             try:

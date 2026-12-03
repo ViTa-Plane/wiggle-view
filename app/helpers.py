@@ -22,6 +22,7 @@ def resolve_settings_file(settings_file=None):
 DEFAULT_SETTINGS = {
     "last_folder": "",
     "clip_folder": "",
+    "dbase_folder": "",
     "clip_overwrite_existing": False,
     "keep_detached_viewers_alive": False,
     "favorites": [],
@@ -44,6 +45,7 @@ DEFAULT_SETTINGS = {
     "include_subfolders": False,
     "subfolder_depth": 1,
     "scroll_speed": 15,
+    "show_folders": False,
     "default_zoom_mode": "Fit to Window (Default)",
     "invert_mouse_wheel_zoom": False,
     "mouse_zoom": True,

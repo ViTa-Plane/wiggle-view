@@ -182,7 +182,7 @@ def _fit_source_to_cell(
 
 def build_image_grid(
     image_paths: list[str],
-    columns: int = 3,
+    columns: int = 4,
     rows: int = 2,
     spacing: int = 12,
     cell_width: int = 512,
@@ -806,7 +806,7 @@ class MakeGridDialog(QDialog, WindowDragHandler):
 
         self.spin_cols = QSpinBox()
         self.spin_cols.setRange(1, 32)
-        self.spin_cols.setValue(3)
+        self.spin_cols.setValue(4)
         self.spin_cols.valueChanged.connect(self._on_cols_changed)
         form.addWidget(QLabel("Columns:"), 0, 0)
         form.addWidget(self.spin_cols, 0, 1)

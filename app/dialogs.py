@@ -667,6 +667,17 @@ class SettingsDialog(QDialog, WindowDragHandler):
         if selected:
             self.clip_folder_edit.setText(selected)
 
+    def _on_browse_dbase_folder(self):
+        current_dir = self.dbase_folder_edit.text().strip()
+        selected = QFileDialog.getExistingDirectory(
+            self,
+            "Select Thumbnails Database Folder",
+            current_dir,
+            QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontResolveSymlinks,
+        )
+        if selected:
+            self.dbase_folder_edit.setText(selected)
+
     def _on_disk_limit_changed(self, text):
         """Disables disk-dependent cache checkboxes when disk cache is disabled."""
         is_enabled = (text != "Disabled")
@@ -723,6 +734,8 @@ class SettingsDialog(QDialog, WindowDragHandler):
         self.clip_folder_edit.setText(str(settings.get("clip_folder", "") or ""))
         self.clip_overwrite_chk.setChecked(bool(settings.get("clip_overwrite_existing", False)))
 
+        self.dbase_folder_edit.setText(str(settings.get("dbase_folder", "") or ""))
+
         self.keep_alive_chk.setChecked(settings.get("keep_detached_viewers_alive", False))
         self.prefetch_chk.setChecked(settings.get("prefetch_images", True))
         self.hw_accel_chk.setChecked(settings.get("smooth_scaling", True))
@@ -748,6 +761,7 @@ class SettingsDialog(QDialog, WindowDragHandler):
         scroll_speed_val = max(1, min(29, int(settings.get("scroll_speed", 15))))
         self.scroll_speed_slider.setValue(scroll_speed_val)
         self.scroll_speed_val_label.setText(f"{scroll_speed_val} px")
+        self.show_folders_chk.setChecked(bool(settings.get("show_folders", False)))
 
         q_val = settings.get("thumbnail_jpeg_quality", 88)
         self.thumb_quality_slider.setValue(q_val)
@@ -790,6 +804,7 @@ class SettingsDialog(QDialog, WindowDragHandler):
             "theme_style": self.theme_combo.currentText(),
             "language": self.lang_combo.currentText(),
             "clip_folder": self.clip_folder_edit.text().strip(),
+            "dbase_folder": self.dbase_folder_edit.text().strip(),
             "clip_overwrite_existing": self.clip_overwrite_chk.isChecked(),
             "keep_detached_viewers_alive": self.keep_alive_chk.isChecked(),
             "prefetch_images": self.prefetch_chk.isChecked(),
@@ -804,6 +819,7 @@ class SettingsDialog(QDialog, WindowDragHandler):
             "include_subfolders": self.include_subfolders_chk.isChecked(),
             "subfolder_depth": self.folder_depth_spin.value(),
             "scroll_speed": self.scroll_speed_slider.value(),
+            "show_folders": self.show_folders_chk.isChecked(),
             "disk_cache_limit_mb": self.disk_limit_combo.currentText(),
             "thread_pool_concurrency": self.thread_combo.currentText(),
             "default_zoom_mode": self.default_zoom_combo.currentText(),
@@ -943,6 +959,11 @@ class SettingsDialog(QDialog, WindowDragHandler):
         _configure_stable_combobox(self.lang_combo, self)
         form_layout.addRow("Language:", self.lang_combo)
 
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("background-color: #1e293b; max-height: 1px;")
+        form_layout.addWidget(sep)
+
         clip_row = QHBoxLayout()
         clip_row.setSpacing(8)
         self.clip_folder_edit = QLineEdit()
@@ -983,6 +1004,48 @@ class SettingsDialog(QDialog, WindowDragHandler):
         form_layout.addRow("", self.clip_overwrite_chk)
 
         general_layout.addLayout(form_layout)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("background-color: #1e293b; max-height: 1px;")
+        form_layout.addWidget(sep)
+
+        dbase_row = QHBoxLayout()
+        dbase_row.setSpacing(8)
+        self.dbase_folder_edit = QLineEdit()
+        self.dbase_folder_edit.setPlaceholderText("<TEMP>/pyqt_slate_thumbnail_cache/")
+        self.dbase_folder_edit.setToolTip(
+            "Destination folder where the thumbnails database is located"
+        )
+
+        self.dbase_browse_btn = QPushButton("Browse...")
+        self.dbase_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dbase_browse_btn.setStyleSheet("""
+                                QPushButton {
+                                    background-color: #131b2e;
+                                    color: #cbd5e1;
+                                    border: 1px solid #1e293b;
+                                    border-radius: 6px;
+                                    padding: 6px 12px;
+                                    font-weight: 600;
+                                    font-size: 12px;
+                                }
+                                QPushButton:hover {
+                                    background-color: #1e293b;
+                                    color: #f8fafc;
+                                    border-color: #334155;
+                                }
+                            """)
+        self.dbase_browse_btn.clicked.connect(self._on_browse_dbase_folder)
+
+        dbase_row.addWidget(self.dbase_folder_edit, stretch=1)
+        dbase_row.addWidget(self.dbase_browse_btn)
+        form_layout.addRow("dBase Folder:", dbase_row)
+
+        general_layout.addLayout(form_layout)
+
+
+
         general_layout.addStretch()
         self.tab_widget.addTab(general_tab, "General")
 
@@ -992,8 +1055,15 @@ class SettingsDialog(QDialog, WindowDragHandler):
         browsing_layout.setContentsMargins(10, 10, 10, 10)
         browsing_layout.setSpacing(14)
 
-        self.include_subfolders_chk = QCheckBox("Include Subfolders")
-        self.include_subfolders_chk.setToolTip("Scan subfolders inside the selected directory for images.")
+        self.show_folders_chk = QCheckBox("Show Folders")
+        self.show_folders_chk.setToolTip(
+            "Display subfolders as thumbnail cards in the main grid (up to 4 preview images). Double-click to open."
+        )
+        self.show_folders_chk.setChecked(False)
+        browsing_layout.addWidget(self.show_folders_chk)
+
+        self.include_subfolders_chk = QCheckBox("Show all images from subfolders (Recursive viewing)")
+        self.include_subfolders_chk.setToolTip("Scan and show images from subfolders inside the selected directory for images.")
         self.include_subfolders_chk.setChecked(False)
         self.include_subfolders_chk.toggled.connect(self._on_include_subfolders_toggled)
         browsing_layout.addWidget(self.include_subfolders_chk)
@@ -1402,12 +1472,14 @@ _KEYBOARD_SHORTCUT_SECTIONS = [
     (
         "GALLERY & MAIN WINDOW",
         [
+            ("Arrow Keys", "Navigate selection across thumbnails in the gallery grid"),
             ("Ctrl + A", "Select all images in the current folder"),
             ("Ctrl + D", "Deselect all images"),
             ("Ctrl + I", "Invert current selection"),
             ("Ctrl + Z", "Undo last file operation"),
             ("Ctrl + Shift + Z", "Redo last undone file operation"),
-            ("Delete / Backspace", "Delete selected files (respects confirmation & Recycle Bin settings)"),
+            ("Delete", "Delete selected files (respects confirmation & Recycle Bin settings)"),
+            ("Backspace", "Browse parent folder of the current folder"),
             ("Space", "Open selected (or first) image in the viewer"),
             ("U", "Center active folder in the directory tree"),
             ("Y", "Scroll to selected thumbnail in the gallery grid"),
@@ -1435,6 +1507,8 @@ _MOUSE_SHORTCUT_SECTIONS = [
             ("Double Click", "Open image in the viewer window"),
             ("Alt + Double Click", "Open image in a pinned/detached viewer window"),
             ("Right Click", "Open context menu on the gallery grid"),
+            ("Mouse Button 5 (Forward)", "Open selected subfolder or return to subfolder if available"),
+            ("Mouse Button 4 (Back)", "Browse parent folder of the current folder"),
             ("Drag & Drop to Tree", "Move dropped files to target folder (hold Ctrl to copy)"),
             ("Drag Title Bar / Grip", "Move window or resize from the bottom-right corner"),
         ],

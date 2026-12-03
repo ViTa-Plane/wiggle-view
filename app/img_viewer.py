@@ -14,6 +14,7 @@ from PySide6.QtGui import (
 from .widgets import ResizeHandleWidget, WindowDragHandler
 from .helpers import load_settings, save_settings, DEFAULT_SETTINGS_FILE
 from .workers import is_animated_gif
+from .folder_view import is_folder_item
 
 SETTINGS_FILE = DEFAULT_SETTINGS_FILE
 
@@ -978,7 +979,10 @@ class ImageViewerWindow(QWidget, WindowDragHandler):
             neighbor_indices.append((self.current_index - step) % len(self.items))
 
         for idx in neighbor_indices:
-            path = self.items[idx].get("file_path")
+            item = self.items[idx]
+            if is_folder_item(item):
+                continue
+            path = item.get("file_path") if isinstance(item, dict) else None
             if path and path != self.image_path and path not in cache and path not in self.in_flight_prefetches:
                 if is_animated_gif(path):
                     continue
@@ -991,6 +995,7 @@ class ImageViewerWindow(QWidget, WindowDragHandler):
         self._closing = True
         if hasattr(self, "canvas") and self.canvas is not None:
             self.canvas.stop_movie()
+
         if self.main_parent and hasattr(self.main_parent, 'workspace_grid'):
             self.main_parent.workspace_grid.selected_file_paths = {self.image_path}
             self.main_parent.workspace_grid.update()
@@ -1002,6 +1007,24 @@ class ImageViewerWindow(QWidget, WindowDragHandler):
                 QTimer.singleShot(
                     0, lambda: self.main_parent.workspace_grid.scroll_to_selected(only_if_out_of_view=True)
                 )
+
+        if self.main_parent and hasattr(self.main_parent, 'workspace_grid'):
+            grid = self.main_parent.workspace_grid
+            if hasattr(grid, 'sync_selected_path'):
+                grid.sync_selected_path(self.image_path, scroll_if_needed=False)
+            else:
+                grid.selected_file_paths = {self.image_path}
+                for i, it in enumerate(getattr(grid, 'cards', ()) or ()):
+                    fp_i = it.get("file_path") if isinstance(it, dict) else None
+                    if fp_i and os.path.normcase(os.path.abspath(fp_i)) == os.path.normcase(
+                            os.path.abspath(self.image_path)):
+                        grid.last_clicked_index = i
+                        break
+                grid.update()
+            self.main_parent.on_card_selected(self.image_path, os.path.basename(self.image_path))
+            self.main_parent.show()
+            QTimer.singleShot(0, lambda g=grid: g.setFocus(Qt.FocusReason.OtherFocusReason))
+
         event.accept()
 
     def keyPressEvent(self, event: QKeyEvent):
@@ -1034,28 +1057,39 @@ class ImageViewerWindow(QWidget, WindowDragHandler):
             super().keyPressEvent(event)
 
     def navigate(self, direction):
-        if not self.items or self._closing:
+        if not self.items or self._closing or direction == 0:
             return
 
-        new_index = self.current_index + direction
+        step = 1 if direction > 0 else -1
+        total = len(self.items)
+        idx = self.current_index
 
-        if not self._loop_navigation:
-            if new_index < 0 or new_index >= len(self.items):
-                return
+        for _ in range(total):
+            idx += step
+            if not self._loop_navigation:
+                if idx < 0 or idx >= total:
+                    return
+            else:
+                idx %= total
 
-        self.canvas.stop_movie()
-        self.current_index = new_index % len(self.items)
-        next_item = self.items[self.current_index]
-        self.image_path = next_item["file_path"]
+            candidate = self.items[idx]
+            fp = candidate.get("file_path") if isinstance(candidate, dict) else None
+            if not fp or is_folder_item(candidate) or os.path.isdir(fp):
+                continue
 
-        self.load_image_threaded(self.image_path)
+            self.canvas.stop_movie()
+            self.current_index = idx
+            self.image_path = fp
 
-        if self.main_parent and hasattr(self.main_parent, 'workspace_grid'):
-            self.main_parent.workspace_grid.selected_file_paths = {self.image_path}
-            self.main_parent.workspace_grid.update()
-            file_title = os.path.basename(self.image_path)
-            self.main_parent.on_card_selected(self.image_path, file_title)
-            self.main_parent.set_status(f"Viewing: {file_title}")
+            self.load_image_threaded(self.image_path)
+
+            if self.main_parent and hasattr(self.main_parent, 'workspace_grid'):
+                self.main_parent.workspace_grid.selected_file_paths = {self.image_path}
+                self.main_parent.workspace_grid.update()
+                file_title = os.path.basename(self.image_path)
+                self.main_parent.on_card_selected(self.image_path, file_title)
+                self.main_parent.set_status(f"Viewing: {file_title}")
+            return
 
     def _setup_viewer_ui(self):
         self.main_layout = QVBoxLayout(self)
