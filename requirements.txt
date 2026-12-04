@@ -3,3 +3,4 @@ PySide6
 pillow
 cryptography
 send2trash
+rarfile
