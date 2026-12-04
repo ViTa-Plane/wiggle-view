@@ -13,6 +13,7 @@ can be imported directly into a main application later.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sqlite3
@@ -149,17 +150,56 @@ def _has_valid_sqlite_header(path: Path) -> bool:
         return False
 
 
-def get_default_cache_db_path(filename: str = "thumbnails_cache.db") -> Path:
+def get_hardcoded_cache_db_path(filename: str = "thumbnails_cache.db") -> Path:
     """
-    Returns the default path in the system temporary folder:
+    Returns the hardcoded fallback path in the system temporary folder:
       <TEMP>/pyqt_slate_thumbnail_cache/thumbnails_cache.db
     """
     temp_root = Path(tempfile.gettempdir())
     return temp_root / "pyqt_slate_thumbnail_cache" / filename
 
 
+def get_settings_dbase_folder(app_folder: Optional[Path] = None) -> Optional[Path]:
+    """
+    Reads `dbase_folder` from `settings.json` located in the parent folder
+    of `app_folder` (defaults to the parent of this script's directory).
+    Returns None if `settings.json` is missing, invalid, or lacks a valid `dbase_folder`.
+    """
+    base_app_dir = app_folder.resolve() if app_folder is not None else Path(__file__).resolve().parent
+    parent_dir = base_app_dir.parent
+    settings_path = parent_dir / "settings.json"
+
+    try:
+        if not settings_path.is_file():
+            return None
+        with settings_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return None
+        raw_folder = data.get("dbase_folder")
+        if not isinstance(raw_folder, str) or not raw_folder.strip():
+            return None
+        folder_path = Path(os.path.expandvars(raw_folder.strip())).expanduser()
+        if not folder_path.is_absolute():
+            folder_path = (parent_dir / folder_path).resolve()
+        return folder_path
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def get_default_cache_db_path(filename: str = "thumbnails_cache.db") -> Path:
+    """
+    Returns `<dbase_folder>/<filename>` from `settings.json` in the parent
+    of the app folder, falling back to the hardcoded temp cache DB path.
+    """
+    configured_folder = get_settings_dbase_folder()
+    if configured_folder is not None:
+        return configured_folder / filename
+    return get_hardcoded_cache_db_path(filename)
+
+
 def resolve_db_path(db_path: Optional[str | os.PathLike] = None) -> Path:
-    """Resolves an explicit path or falls back to the default temp cache DB path."""
+    """Resolves an explicit path or falls back to the configured/default cache DB path."""
     if db_path is None or str(db_path).strip() == "":
         return get_default_cache_db_path()
     return Path(db_path)
