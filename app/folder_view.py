@@ -1,13 +1,17 @@
+import hashlib
 import os
+import re
 import shutil
 import tempfile
 import zipfile
 from collections import OrderedDict
+from PIL import Image, ImageOps
 
 from PySide6.QtCore import Qt, QRect, QSize, QTimer
 from PySide6.QtGui import QColor, QFont, QImageReader, QPainter, QPen, QPixmap
 
 from .helpers import DEFAULT_SETTINGS_FILE, load_settings, normalize_path, path_key
+from .sqlite_thumb_cache import ThumbnailSQLiteCache
 
 try:
     import rarfile as _rarfile
@@ -17,6 +21,15 @@ except ImportError:
 _FOLDER_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
 _ARCHIVE_EXTS = (".cbz", ".cbr")
 _MAX_PREVIEW_THUMBS = 4
+_INVALID_WIN_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _sanitize_path_segment(segment: str) -> str:
+    """Sanitizes a single path segment (folder or filename) for safe extraction on Windows."""
+    cleaned = _INVALID_WIN_CHARS_RE.sub("_", (segment or "").strip())
+    # Windows disallows trailing spaces or periods in folder/file names
+    cleaned = cleaned.rstrip(" .")
+    return cleaned or "_"
 
 
 def is_archive_path(path: str) -> bool:
@@ -55,6 +68,46 @@ def _is_image_member_name(member_name: str) -> bool:
     if not base or base.startswith(".") or "__MACOSX/" in norm:
         return False
     return base.lower().endswith(_FOLDER_IMAGE_EXTS)
+
+
+def _decode_square_preview_pil(image_path: str, box_size: int):
+    """Decodes an image file into a center-cropped square PIL Image for folder collage tiles."""
+    if not image_path or box_size <= 0 or not os.path.isfile(image_path):
+        return None
+    size_px = max(16, int(box_size))
+    with ThumbnailSQLiteCache._pil_decode_lock:
+        with Image.open(image_path) as raw_img:
+            raw_img.load()
+            transposed = ImageOps.exif_transpose(raw_img)
+            if transposed is not raw_img:
+                raw_img.close()
+                img = transposed
+            else:
+                img = raw_img
+
+            try:
+                has_palette_transparency = (
+                    img.mode == "P" and "transparency" in getattr(img, "info", {})
+                )
+                if has_palette_transparency or img.mode in ("RGBA", "LA", "PA"):
+                    work_img = img.convert("RGBA")
+                elif img.mode not in ("RGB", "L"):
+                    work_img = img.convert("RGB")
+                else:
+                    work_img = img.copy()
+
+                try:
+                    fitted = ImageOps.fit(
+                        work_img,
+                        (size_px, size_px),
+                        method=Image.Resampling.LANCZOS,
+                        centering=(0.5, 0.5),
+                    )
+                    return fitted
+                finally:
+                    work_img.close()
+            finally:
+                img.close()
 
 
 def _load_small_preview_pixmap(image_path: str, box_size: int) -> QPixmap:
@@ -117,6 +170,7 @@ class FolderGridController:
         self._archive_extract_root = os.path.join(tempfile.gettempdir(), "wiggleview_readonly_archives")
         os.makedirs(self._archive_extract_root, exist_ok=True)
         self._archive_member_cache = {}
+        self._folder_preview_cache = {}
         self._rar_available = self._detect_rar_support()
 
     @staticmethod
@@ -137,9 +191,76 @@ class FolderGridController:
                 return True
         return False
 
+    def _get_db_cache(self):
+        """Returns the shared ThumbnailSQLiteCache instance when disk caching is enabled."""
+        db_cache = getattr(self.win, "thumb_db_cache", None) if self.win is not None else None
+        if db_cache is not None and not getattr(db_cache, "_closed", False):
+            return db_cache
+
+        settings = getattr(self.win, "_cached_settings", None) if self.win is not None else None
+        if not isinstance(settings, dict):
+            settings = load_settings(self.settings_file)
+
+        limit_str = str(settings.get("disk_cache_limit_mb", "1 GB") or "")
+        if limit_str.strip().lower() == "disabled":
+            return None
+
+        cache_dir = getattr(self.win, "thumb_cache_dir", None) if self.win is not None else None
+        if not cache_dir:
+            cache_dir = os.path.join(tempfile.gettempdir(), "pyqt_slate_thumbnail_cache")
+
+        encrypt_enabled = bool(settings.get("encrypt_thumbnail_cache", True))
+        try:
+            return ThumbnailSQLiteCache.get_shared(cache_dir, encrypt_enabled=encrypt_enabled)
+        except Exception:
+            return None
+
+    def _get_cache_jpeg_quality(self) -> int:
+        if self.win is not None and hasattr(self.win, "_cached_jpeg_quality"):
+            try:
+                return max(1, min(100, int(self.win._cached_jpeg_quality)))
+            except (TypeError, ValueError):
+                pass
+        settings = getattr(self.win, "_cached_settings", None) if self.win is not None else None
+        if not isinstance(settings, dict):
+            settings = load_settings(self.settings_file)
+        try:
+            return max(1, min(100, int(settings.get("thumbnail_jpeg_quality", 90))))
+        except (TypeError, ValueError):
+            return 90
+
+    @staticmethod
+    def _make_folder_tile_cache_key(
+        image_path: str,
+        box_size: int,
+        jpeg_quality: int,
+        archive_source: str = "",
+        archive_member: str = "",
+    ) -> str:
+        """Builds a deterministic SHA-256 key for folder/archive collage tiles in thumbnails_cache.db."""
+        size_px = max(16, int(box_size))
+        qual = max(1, min(100, int(jpeg_quality)))
+        if archive_source and archive_member:
+            abs_arc = os.path.abspath(archive_source)
+            norm_member = archive_member.replace("\\", "/")
+            try:
+                st = os.stat(abs_arc)
+                sig = f"folder_tile_arc|{abs_arc}|{st.st_size}|{st.st_mtime_ns}|{norm_member}|{size_px}|{qual}"
+            except OSError:
+                sig = f"folder_tile_arc|{abs_arc}|{norm_member}|{size_px}|{qual}"
+        else:
+            abs_p = os.path.abspath(image_path)
+            try:
+                st = os.stat(abs_p)
+                sig = f"folder_tile_file|{abs_p}|{st.st_size}|{st.st_mtime_ns}|{size_px}|{qual}"
+            except OSError:
+                sig = f"folder_tile_file|{abs_p}|{size_px}|{qual}"
+        return hashlib.sha256(sig.encode("utf-8", errors="replace")).hexdigest()
+
     def clear_cache(self):
         self._preview_cache.clear()
         self._archive_member_cache.clear()
+        self._folder_preview_cache.clear()
         if os.path.isdir(self._archive_extract_root):
             for entry in os.listdir(self._archive_extract_root):
                 target = os.path.join(self._archive_extract_root, entry)
@@ -150,7 +271,7 @@ class FolderGridController:
                         os.remove(target)
                 except OSError:
                     pass
-            os.makedirs(self._archive_extract_root, exist_ok=True)
+        os.makedirs(self._archive_extract_root, exist_ok=True)
 
     def _archive_session_dir(self, archive_path: str) -> str:
         key_str = path_key(archive_path)
@@ -195,19 +316,22 @@ class FolderGridController:
         return members
 
     def extract_archive_member(self, archive_path: str, member_name: str) -> str:
-        """Extracts a single image member from a .cbz or .cbr into a read-only temp path."""
+        """Extracts a single image member (including nested subfolder members) into a read-only temp path."""
         norm_p = normalize_path(archive_path)
         if not norm_p or not member_name or not os.path.isfile(norm_p):
             return ""
 
         session_dir = self._archive_session_dir(norm_p)
         rel_clean = member_name.replace("\\", "/").lstrip("/")
-        safe_parts = [part for part in rel_clean.split("/") if part not in ("", ".", "..")]
-        if not safe_parts:
+        raw_parts = [part for part in rel_clean.split("/") if part not in ("", ".", "..")]
+        if not raw_parts:
             return ""
 
+        safe_parts = [_sanitize_path_segment(part) for part in raw_parts]
         out_path = os.path.join(session_dir, *safe_parts)
-        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        parent_dir = os.path.dirname(out_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
         if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
             return out_path
 
@@ -216,13 +340,13 @@ class FolderGridController:
             if ext == ".cbz":
                 with zipfile.ZipFile(norm_p, "r") as zf:
                     data = zf.read(member_name)
-                with open(out_path, "wb") as f:
-                    f.write(data)
+                    with open(out_path, "wb") as f:
+                        f.write(data)
             elif ext == ".cbr" and self._rar_available and _rarfile is not None:
                 with _rarfile.RarFile(norm_p, "r") as rf:
                     data = rf.read(member_name)
-                with open(out_path, "wb") as f:
-                    f.write(data)
+                    with open(out_path, "wb") as f:
+                        f.write(data)
             else:
                 return ""
         except Exception:
@@ -238,9 +362,11 @@ class FolderGridController:
             return []
 
         extracted_items = []
+        failed_count = 0
         for idx, member in enumerate(members):
             extracted_path = self.extract_archive_member(norm_p, member)
             if not extracted_path or not os.path.isfile(extracted_path):
+                failed_count += 1
                 continue
             try:
                 st = os.stat(extracted_path)
@@ -250,7 +376,8 @@ class FolderGridController:
                 size_val = 0
                 mtime_val = 0.0
 
-            base_name = os.path.basename(member.replace("\\", "/")) or os.path.basename(extracted_path)
+            norm_member = member.replace("\\", "/").lstrip("/")
+            base_name = os.path.basename(norm_member) or os.path.basename(extracted_path)
             display = (base_name[:16] + "..") if len(base_name) > 18 else base_name
             ext = os.path.splitext(base_name)[1].lower()
             extracted_items.append(
@@ -271,6 +398,12 @@ class FolderGridController:
                     "is_animated_gif": ext == ".gif",
                 }
             )
+
+        if failed_count and hasattr(self.win, "set_status"):
+            self.win.set_status(
+                f"Skipped {failed_count} unreadable archive entry(s) in {os.path.basename(norm_p)}.",
+                log=True,
+            )
         return extracted_items
 
     def _rehydrate_missing_archive_items(self, archive_path: str, existing_items: list) -> list:
@@ -280,7 +413,8 @@ class FolderGridController:
             return list(existing_items or [])
 
         members = self.list_archive_image_members(norm_p)
-        member_by_key = {m.replace("\\", "/").lower(): m for m in members}
+        member_by_norm = {m.replace("\\", "/").lstrip("/").lower(): m for m in members}
+        member_by_base = {os.path.basename(m.replace("\\", "/")).lower(): m for m in members}
         restored = []
         for it in (existing_items or []):
             if not isinstance(it, dict):
@@ -292,8 +426,14 @@ class FolderGridController:
             fp = item_copy.get("file_path")
             member = item_copy.get("archive_member")
             if not member and fp:
-                base_low = os.path.basename(fp).lower()
-                member = member_by_key.get(base_low)
+                norm_fp = fp.replace("\\", "/").lower()
+                for m_key, m_val in member_by_norm.items():
+                    if norm_fp.endswith("/" + m_key):
+                        member = m_val
+                        break
+                if not member:
+                    base_low = os.path.basename(fp).lower()
+                    member = member_by_base.get(base_low)
             if not fp or not os.path.isfile(fp) or os.path.getsize(fp) == 0:
                 if member:
                     re_path = self.extract_archive_member(norm_p, member)
@@ -308,37 +448,110 @@ class FolderGridController:
                             item_copy["mtime"] = st.st_mtime
                         except OSError:
                             pass
-                        restored.append(item_copy)
-                        continue
+                restored.append(item_copy)
+                continue
             restored.append(item_copy)
 
         if not restored and members:
             return self.extract_all_archive_items(norm_p)
         return restored
 
-    def get_preview_pixmap(self, image_path: str, box_size: int) -> QPixmap:
-        """Returns a cached or freshly decoded small preview QPixmap for a folder/archive collage slot."""
-        if not image_path or box_size <= 0:
+    def _put_memory_preview(self, mem_key, px: QPixmap):
+        if px is None or px.isNull():
+            return
+        self._preview_cache[mem_key] = px
+        self._preview_cache.move_to_end(mem_key)
+        while len(self._preview_cache) > self.max_preview_cache:
+            self._preview_cache.popitem(last=False)
+
+    def get_preview_pixmap(
+        self,
+        image_path: str,
+        box_size: int,
+        archive_source: str = "",
+        archive_member: str = "",
+    ) -> QPixmap:
+        """Returns a cached (RAM -> SQLite DB) or freshly decoded square preview QPixmap for a folder/archive collage slot."""
+        if box_size <= 0 or (not image_path and not (archive_source and archive_member)):
             return QPixmap()
-        key = (path_key(image_path), int(box_size))
-        cached = self._preview_cache.get(key)
+
+        size_px = int(box_size)
+        if archive_source and archive_member:
+            mem_key = ("arc", path_key(archive_source), archive_member.replace("\\", "/"), size_px)
+        else:
+            mem_key = ("file", path_key(image_path), size_px)
+
+        cached = self._preview_cache.get(mem_key)
         if cached is not None:
             try:
                 if not cached.isNull():
-                    self._preview_cache.move_to_end(key)
+                    self._preview_cache.move_to_end(mem_key)
                     return cached
             except RuntimeError:
-                self._preview_cache.pop(key, None)
+                self._preview_cache.pop(mem_key, None)
 
-        px = _load_small_preview_pixmap(image_path, int(box_size))
+        db_cache = self._get_db_cache()
+        jpeg_quality = self._get_cache_jpeg_quality()
+        db_key = None
+
+        if db_cache is not None:
+            db_key = self._make_folder_tile_cache_key(
+                image_path,
+                size_px,
+                jpeg_quality,
+                archive_source=archive_source,
+                archive_member=archive_member,
+            )
+            qimg = db_cache.get_qimage(db_key)
+            if qimg is not None and not qimg.isNull():
+                px = QPixmap.fromImage(qimg)
+                if not px.isNull():
+                    self._put_memory_preview(mem_key, px)
+                    return px
+
+        # Cache miss: extract archive member lazily if needed
+        resolved_path = image_path
+        if (not resolved_path or not os.path.isfile(resolved_path)) and archive_source and archive_member:
+            resolved_path = self.extract_archive_member(archive_source, archive_member)
+
+        if not resolved_path or not os.path.isfile(resolved_path):
+            return QPixmap()
+
+        if db_cache is not None and db_key is not None:
+            try:
+                pil_tile = _decode_square_preview_pil(resolved_path, size_px)
+                if pil_tile is not None:
+                    try:
+                        virtual_src = (
+                            f"{os.path.abspath(archive_source)}::{archive_member}"
+                            if (archive_source and archive_member)
+                            else os.path.abspath(resolved_path)
+                        )
+                        db_cache.put_pil_image(db_key, virtual_src, pil_tile, jpeg_quality=jpeg_quality)
+                        qimg = db_cache.get_qimage(db_key)
+                        if qimg is not None and not qimg.isNull():
+                            px = QPixmap.fromImage(qimg)
+                            if not px.isNull():
+                                self._put_memory_preview(mem_key, px)
+                                return px
+                    finally:
+                        pil_tile.close()
+            except Exception:
+                pass
+
+        px = _load_small_preview_pixmap(resolved_path, size_px)
         if not px.isNull():
-            self._preview_cache[key] = px
-            while len(self._preview_cache) > self.max_preview_cache:
-                self._preview_cache.popitem(last=False)
+            self._put_memory_preview(mem_key, px)
         return px
 
-    def scan_direct_subfolders(self, parent_folder: str, sort_criteria="name", sort_reverse=False) -> list:
-        """Scans direct subfolders and .cbz/.cbr archives inside parent_folder as read-only folder items."""
+    def scan_direct_subfolders(
+        self,
+        parent_folder: str,
+        sort_criteria="name",
+        sort_reverse=False,
+        defer_previews: bool = False,
+    ) -> list:
+        """Scans direct subfolders and .cbz/.cbr archives inside parent_folder as folder/archive items."""
         if not parent_folder or not os.path.isdir(parent_folder):
             return []
 
@@ -357,7 +570,11 @@ class FolderGridController:
                             except OSError:
                                 mtime = 0.0
 
-                            preview_images = self._collect_folder_preview_images(sub_path, limit=_MAX_PREVIEW_THUMBS)
+                            preview_images = (
+                                []
+                                if defer_previews
+                                else self._collect_folder_preview_images(sub_path, limit=_MAX_PREVIEW_THUMBS)
+                            )
                             name = entry.name
                             display = (name[:16] + "..") if len(name) > 18 else name
                             folder_entries.append(
@@ -369,6 +586,8 @@ class FolderGridController:
                                     "is_archive": False,
                                     "read_only": False,
                                     "preview_images": preview_images,
+                                    "preview_members": [],
+                                    "previews_resolved": not defer_previews,
                                     "size": 0,
                                     "mtime": mtime,
                                     "ext": "",
@@ -387,7 +606,19 @@ class FolderGridController:
                                 mtime = 0.0
                                 fsize = 0
 
-                            preview_images = self._collect_archive_preview_images(arc_path, limit=_MAX_PREVIEW_THUMBS)
+                            if defer_previews:
+                                preview_members = []
+                                preview_images = []
+                                resolved_flag = False
+                            else:
+                                preview_members = self.list_archive_image_members(arc_path)[:_MAX_PREVIEW_THUMBS]
+                                preview_images = self._collect_archive_preview_images(
+                                    arc_path,
+                                    limit=_MAX_PREVIEW_THUMBS,
+                                    members=preview_members,
+                                )
+                                resolved_flag = True
+
                             name = entry.name
                             display = (name[:16] + "..") if len(name) > 18 else name
                             ext = os.path.splitext(name)[1].lower()
@@ -400,6 +631,8 @@ class FolderGridController:
                                     "is_archive": True,
                                     "read_only": True,
                                     "preview_images": preview_images,
+                                    "preview_members": preview_members,
+                                    "previews_resolved": resolved_flag,
                                     "size": fsize,
                                     "mtime": mtime,
                                     "ext": ext,
@@ -424,6 +657,32 @@ class FolderGridController:
             )
         return folder_entries
 
+    def resolve_item_previews(self, item: dict) -> bool:
+        """Populates preview_images / preview_members for a folder or archive item if not yet resolved."""
+        if not isinstance(item, dict) or not is_folder_item(item):
+            return False
+        if item.get("previews_resolved"):
+            return False
+
+        fp = item.get("file_path") or ""
+        is_ro = bool(item.get("read_only", False)) or is_archive_path(fp)
+        if is_ro and fp and os.path.isfile(fp):
+            members = self.list_archive_image_members(fp)[:_MAX_PREVIEW_THUMBS]
+            paths = self._collect_archive_preview_images(fp, limit=_MAX_PREVIEW_THUMBS, members=members)
+            item["preview_members"] = members
+            item["preview_images"] = paths
+            item["previews_resolved"] = True
+            return True
+        if fp and os.path.isdir(fp):
+            paths = self._collect_folder_preview_images(fp, limit=_MAX_PREVIEW_THUMBS)
+            item["preview_images"] = paths
+            item["preview_members"] = []
+            item["previews_resolved"] = True
+            return True
+
+        item["previews_resolved"] = True
+        return False
+
     @staticmethod
     def _collect_folder_preview_images(folder_path: str, limit: int = _MAX_PREVIEW_THUMBS) -> list:
         """Returns up to `limit` sorted image file paths directly inside `folder_path`."""
@@ -446,19 +705,69 @@ class FolderGridController:
         found.sort(key=lambda p: os.path.basename(p).lower())
         return found[:limit]
 
-    def _collect_archive_preview_images(self, archive_path: str, limit: int = _MAX_PREVIEW_THUMBS) -> list:
-        """Extracts up to `limit` preview images from a .cbz/.cbr archive for its collage card."""
+    def _collect_archive_preview_images(
+        self,
+        archive_path: str,
+        limit: int = _MAX_PREVIEW_THUMBS,
+        members: list = None,
+    ) -> list:
+        """Resolves up to `limit` preview paths for a .cbz/.cbr archive, skipping temp extraction if already cached in SQLite."""
         if not archive_path or limit <= 0 or not os.path.isfile(archive_path):
             return []
-        members = self.list_archive_image_members(archive_path)[:limit]
+        target_members = list(members) if members is not None else self.list_archive_image_members(archive_path)[:limit]
+        if not target_members:
+            return []
+
+        grid = getattr(self.win, "workspace_grid", None) if self.win is not None else None
+        img_size = int(getattr(grid, "image_size", 170) or 170)
+        tile_box = max(16, (img_size - 12 - 6) // 2)
+
+        db_cache = self._get_db_cache()
+        jpeg_quality = self._get_cache_jpeg_quality()
+
         paths = []
-        for member in members:
+        for member in target_members[:limit]:
+            mem_key = ("arc", path_key(archive_path), member.replace("\\", "/"), tile_box)
+            if mem_key in self._preview_cache:
+                paths.append("")
+                continue
+
+            if db_cache is not None:
+                db_key = self._make_folder_tile_cache_key(
+                    "",
+                    tile_box,
+                    jpeg_quality,
+                    archive_source=archive_path,
+                    archive_member=member,
+                )
+                # Check pending puts or SQLite DB without extracting archive to disk
+                with db_cache._lock:
+                    in_pending = db_key in db_cache._pending_puts
+                if in_pending:
+                    paths.append("")
+                    continue
+                try:
+                    row = db_cache._get_conn().execute(
+                        "SELECT 1 FROM thumbnails WHERE cache_key = ? LIMIT 1",
+                        (db_key,),
+                    ).fetchone()
+                    if row:
+                        paths.append("")
+                        continue
+                except Exception:
+                    pass
+
             extracted = self.extract_archive_member(archive_path, member)
-            if extracted and os.path.isfile(extracted):
-                paths.append(normalize_path(extracted))
+            paths.append(normalize_path(extracted) if (extracted and os.path.isfile(extracted)) else "")
         return paths
 
-    def build_combined_grid_items(self, current_folder: str, image_items: list, settings=None) -> list:
+    def build_combined_grid_items(
+        self,
+        current_folder: str,
+        image_items: list,
+        settings=None,
+        defer_previews: bool = False,
+    ) -> list:
         """Places current-folder subfolder and .cbz/.cbr archive cards before image cards when enabled."""
         images = [it for it in (image_items or []) if not is_folder_item(it)]
         if not is_show_folders_enabled(settings=settings, settings_file=self.settings_file):
@@ -468,7 +777,12 @@ class FolderGridController:
 
         crit = getattr(self.win, "current_sort_criteria", "name")
         rev = bool(getattr(self.win, "sort_reverse", False))
-        folder_cards = self.scan_direct_subfolders(current_folder, sort_criteria=crit, sort_reverse=rev)
+        folder_cards = self.scan_direct_subfolders(
+            current_folder,
+            sort_criteria=crit,
+            sort_reverse=rev,
+            defer_previews=defer_previews,
+        )
         return folder_cards + images
 
     def open_archive_as_readonly_folder(self, archive_path: str) -> bool:
@@ -620,7 +934,10 @@ class FolderGridController:
         painter.drawRoundedRect(img_rect, 6, 6)
 
         preview_paths = list(item.get("preview_images") or [])[:_MAX_PREVIEW_THUMBS]
-        if not preview_paths:
+        preview_members = list(item.get("preview_members") or [])[:_MAX_PREVIEW_THUMBS]
+        slot_count = max(len(preview_paths), len(preview_members))
+
+        if slot_count == 0:
             painter.setPen(QPen(QColor("#fbbf24" if is_ro else "#60a5fa"), 2))
             painter.setBrush(QColor(120, 53, 15, 110) if is_ro else QColor(30, 58, 138, 120))
             tab_w = img_rect.width() // 3
@@ -656,14 +973,21 @@ class FolderGridController:
 
             tile_bg = QColor("#0b0f19")
             tile_border = QPen(QColor("#1e293b"), 1)
+            arc_source = item.get("file_path", "") if is_ro else ""
             for idx, slot_rect in enumerate(slot_rects):
                 painter.fillRect(slot_rect, tile_bg)
                 painter.setPen(tile_border)
                 painter.drawRect(slot_rect)
 
-                if idx < len(preview_paths):
-                    img_p = preview_paths[idx]
-                    px = self.get_preview_pixmap(img_p, min(slot_rect.width(), slot_rect.height()))
+                if idx < slot_count:
+                    img_p = preview_paths[idx] if idx < len(preview_paths) else ""
+                    arc_member = preview_members[idx] if idx < len(preview_members) else ""
+                    px = self.get_preview_pixmap(
+                        img_p,
+                        min(slot_rect.width(), slot_rect.height()),
+                        archive_source=arc_source,
+                        archive_member=arc_member,
+                    )
                     if px is not None and not px.isNull():
                         dx = slot_rect.x() + (slot_rect.width() - px.width()) // 2
                         dy = slot_rect.y() + (slot_rect.height() - px.height()) // 2
@@ -672,18 +996,18 @@ class FolderGridController:
                         if hasattr(self.win, "_schedule_grid_repaint"):
                             QTimer.singleShot(0, self.win._schedule_grid_repaint)
 
-            if is_ro:
-                ext_label = os.path.splitext(item.get("file_path", ""))[1].upper().lstrip(".") or "RO"
-                badge_text = f"{ext_label}"
-                b_font = QFont("sans-serif", 8, QFont.Weight.Bold)
-                painter.setFont(b_font)
-                bw = painter.fontMetrics().horizontalAdvance(badge_text) + 10
-                bh = 16
-                bx = img_rect.x() + img_rect.width() - bw - 4
-                by = img_rect.y() + 4
-                b_rect = QRect(bx, by, bw, bh)
-                painter.setBrush(QColor(15, 23, 42, 225))
-                painter.setPen(QPen(QColor("#f59e0b"), 1))
-                painter.drawRoundedRect(b_rect, 4, 4)
-                painter.setPen(QColor("#fde68a"))
-                painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+        if is_ro:
+            ext_label = os.path.splitext(item.get("file_path", ""))[1].upper().lstrip(".") or "RO"
+            badge_text = f"{ext_label}"
+            b_font = QFont("sans-serif", 8, QFont.Weight.Bold)
+            painter.setFont(b_font)
+            bw = painter.fontMetrics().horizontalAdvance(badge_text) + 10
+            bh = 16
+            bx = img_rect.x() + img_rect.width() - bw - 4
+            by = img_rect.y() + 4
+            b_rect = QRect(bx, by, bw, bh)
+            painter.setBrush(QColor(15, 23, 42, 225))
+            painter.setPen(QPen(QColor("#f59e0b"), 1))
+            painter.drawRoundedRect(b_rect, 4, 4)
+            painter.setPen(QColor("#fde68a"))
+            painter.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
