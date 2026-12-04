@@ -475,8 +475,6 @@ class ResponsiveGridWidget(QWidget):
             event.accept()
             return
 
-
-
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_start_pos = event.position().toPoint()
 
@@ -799,6 +797,7 @@ class ResponsiveGridWidget(QWidget):
             )
 
             queued_updates = []
+            resolved_any_folder_preview = False
 
             for row in range(start_row, end_row):
                 for col in range(cols):
@@ -828,6 +827,9 @@ class ResponsiveGridWidget(QWidget):
                     img_rect = QRect(img_x, img_y, self.image_size, self.image_size)
 
                     if can_paint_folder_cards and is_folder_item(item):
+                        if not item.get("previews_resolved") and hasattr(folder_ctrl, "resolve_item_previews"):
+                            if folder_ctrl.resolve_item_previews(item):
+                                resolved_any_folder_preview = True
                         folder_ctrl.paint_folder_card_body(painter, item, img_rect, is_selected, placeholder_bg)
                     else:
                         px = self.pixmap_cache.get(file_path)
@@ -889,6 +891,9 @@ class ResponsiveGridWidget(QWidget):
 
                     text_rect = QRect(x + 6, y + card_h - 32, card_w - 12, 26)
                     painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, item.get("display_name", ""))
+
+            if resolved_any_folder_preview and main_window is not None and hasattr(main_window, "_schedule_grid_repaint"):
+                QTimer.singleShot(0, main_window._schedule_grid_repaint)
 
             if queued_updates:
                 if not hasattr(self, "_queued_thumb_items"):

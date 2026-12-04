@@ -141,7 +141,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
 
         self.grid_repaint_timer = QTimer(self)
         self.grid_repaint_timer.setSingleShot(True)
-        self.grid_repaint_timer.setInterval(100)
+        self.grid_repaint_timer.setInterval(80)
         self.grid_repaint_timer.timeout.connect(self._flush_grid_repaint)
         self.needs_layout_update = False
 
@@ -188,6 +188,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
             self.path_label.setText(f"{folder_dir}")
             self.save_last_folder(folder_dir)
             QTimer.singleShot(15, lambda fp=folder_dir: self.folder_sync.sync_file_watcher_paths(fp))
+            self._populate_initial_folder_cards(folder_dir)
 
             self.scan_id += 1
             scanner_task = FolderScannerTask(
@@ -205,6 +206,27 @@ class MainWindow(QMainWindow, WindowDragHandler):
         if self.crash_log_path and self.debug_mode:
             print(f"Crash report log: {self.crash_log_path}")
         QTimer.singleShot(150, self.center_current_folder_in_tree)
+
+    def _populate_initial_folder_cards(self, folder_path: str):
+        """Immediately shows lightweight folder/archive cards before heavy preview/image scans finish."""
+        if not hasattr(self, "folder_view") or self.folder_view is None:
+            return
+        if not folder_path or not os.path.isdir(folder_path):
+            return
+        if not is_show_folders_enabled(settings=self._cached_settings, settings_file=SETTINGS_FILE):
+            return
+        folder_cards = self.folder_view.scan_direct_subfolders(
+            folder_path,
+            sort_criteria=self.current_sort_criteria,
+            sort_reverse=self.sort_reverse,
+            defer_previews=True,
+        )
+        if folder_cards:
+            self.loaded_items = folder_cards
+            self.rebuild_path_index()
+            grid = getattr(self, "workspace_grid", None)
+            if _qt_alive(grid):
+                grid.set_cards(self.loaded_items)
 
     def _is_shutting_down(self):
         return bool(self._is_closing)
@@ -305,8 +327,8 @@ class MainWindow(QMainWindow, WindowDragHandler):
             return -1
         return self.scan_id
 
-    def _apply_folder_cards_if_enabled(self):
-        """Ensures direct subfolder cards stay prepended when 'show_folders' is active."""
+    def _apply_folder_cards_if_enabled(self, defer_previews: bool = False):
+        """Ensures direct subfolder and archive cards stay prepended when 'show_folders' is active."""
         if not hasattr(self, "folder_view") or self.folder_view is None:
             return
         if not self.current_watched_dir or not os.path.isdir(self.current_watched_dir):
@@ -323,17 +345,20 @@ class MainWindow(QMainWindow, WindowDragHandler):
             if it.get("file_path")
         }
         rebuilt = self.folder_view.build_combined_grid_items(
-            self.current_watched_dir, images_only, self._cached_settings
+            self.current_watched_dir,
+            images_only,
+            self._cached_settings,
+            defer_previews=defer_previews,
         )
         merged = []
         for it in rebuilt:
             if is_folder_item(it):
                 norm_fp = normalize_path(it.get("file_path"))
                 prev = folder_map.get(norm_fp)
-                if not it.get("preview_images") and hasattr(self.folder_view, "_collect_folder_preview_images") and os.path.isdir(norm_fp):
-                    it["preview_images"] = self.folder_view._collect_folder_preview_images(norm_fp)
-                elif prev is not None and not it.get("preview_images") and prev.get("preview_images"):
-                    it["preview_images"] = list(prev["preview_images"])
+                if prev is not None and prev.get("previews_resolved"):
+                    it["preview_images"] = list(prev.get("preview_images") or [])
+                    it["preview_members"] = list(prev.get("preview_members") or [])
+                    it["previews_resolved"] = True
             merged.append(it)
         self.loaded_items = merged
         self.rebuild_path_index()
@@ -355,7 +380,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
 
         if not has_folders or not grid_has_folders:
             self.sort_loaded_items_quietly()
-            self._apply_folder_cards_if_enabled()
+            self._apply_folder_cards_if_enabled(defer_previews=True)
             if _qt_alive(grid):
                 grid.set_cards(self.loaded_items)
                 grid.update()
@@ -378,7 +403,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
         if self.needs_layout_update:
             self.needs_layout_update = False
             self.sort_loaded_items_quietly()
-            self._apply_folder_cards_if_enabled()
+            self._apply_folder_cards_if_enabled(defer_previews=True)
             grid.set_cards(self.loaded_items)
         else:
             grid.update()
@@ -802,7 +827,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
             self.sort_loaded_items_quietly()
             if hasattr(self, "folder_view") and self.folder_view is not None:
                 self.loaded_items = self.folder_view.build_combined_grid_items(
-                    folder_path, self.loaded_items, self._cached_settings
+                    folder_path, self.loaded_items, self._cached_settings, defer_previews=True
                 )
             self.rebuild_path_index()
             if _qt_alive(grid):
@@ -830,10 +855,13 @@ class MainWindow(QMainWindow, WindowDragHandler):
 
         self.loaded_items.clear()
         self.items_by_path.clear()
-        if _qt_alive(grid):
-            grid.set_cards(self.loaded_items)
         if hasattr(grid, 'clear_cache_if_needed'):
             grid.clear_cache_if_needed(max_allowed=3000)
+
+        # Immediately populate lightweight folder/archive cards so the grid isn't blank during scan
+        self._populate_initial_folder_cards(folder_path)
+        if _qt_alive(grid) and not self.loaded_items:
+            grid.set_cards(self.loaded_items)
 
         self.set_status(f"Scanning folder: {os.path.basename(folder_path)}")
         sidebar = getattr(self, "right_sidebar", None)
@@ -873,9 +901,9 @@ class MainWindow(QMainWindow, WindowDragHandler):
                 self.total_thumbs_to_generate += 1
                 self.start_thumbnail_task(file_path, scan_id)
 
-        if len(self.loaded_items) == len(batch):
+        if len([it for it in self.loaded_items if not is_folder_item(it)]) == len(batch):
             self.sort_loaded_items_quietly()
-            self._apply_folder_cards_if_enabled()
+            self._apply_folder_cards_if_enabled(defer_previews=True)
             self.needs_layout_update = False
             if _qt_alive(grid):
                 grid.set_cards(self.loaded_items)
@@ -891,7 +919,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
         self.needs_layout_update = False
 
         if total_count == 0:
-            self._apply_folder_cards_if_enabled()
+            self._apply_folder_cards_if_enabled(defer_previews=True)
             if _qt_alive(grid):
                 grid.set_cards(self.loaded_items)
             self.set_status("No images found in folder")
@@ -905,11 +933,11 @@ class MainWindow(QMainWindow, WindowDragHandler):
 
             if hasattr(self, "folder_view") and self.folder_view is not None and self.current_watched_dir:
                 self.loaded_items = self.folder_view.build_combined_grid_items(
-                    self.current_watched_dir, image_only, self._cached_settings
+                    self.current_watched_dir, image_only, self._cached_settings, defer_previews=True
                 )
                 self.rebuild_path_index()
             else:
-                self._apply_folder_cards_if_enabled()
+                self._apply_folder_cards_if_enabled(defer_previews=True)
 
             if _qt_alive(grid):
                 grid.set_cards(self.loaded_items)
@@ -1383,7 +1411,7 @@ class MainWindow(QMainWindow, WindowDragHandler):
             self.set_status(f"Sorted by File Type ({'Z-A' if is_rev else 'A-Z'})")
 
         self.sort_loaded_items_quietly()
-        self._apply_folder_cards_if_enabled()
+        self._apply_folder_cards_if_enabled(defer_previews=True)
 
         image_only = [it for it in self.loaded_items if not is_folder_item(it)]
         if self.current_watched_dir and self.current_watched_dir in self.folder_scan_cache:
