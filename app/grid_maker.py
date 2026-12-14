@@ -8,10 +8,10 @@ from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QSpinBox, QCheckBox, QComboBox, QPushButton, QFileDialog,
     QColorDialog, QFrame, QGraphicsDropShadowEffect, QSizePolicy, QListView,
-    QProgressBar
+    QProgressBar, QWidget
 )
-from PySide6.QtCore import Qt, QTimer, QObject, QRunnable, QThreadPool, Signal
-from PySide6.QtGui import QColor, QImage, QPixmap
+from PySide6.QtCore import Qt, QTimer, QObject, QRunnable, QThreadPool, Signal, QPoint, QPointF, QRectF
+from PySide6.QtGui import QColor, QImage, QPixmap, QPainter, QPen, QFont
 
 from .helpers import write_bytes_atomic, apply_main_window_icon
 from .widgets import WindowDragHandler, TitleBar, ResizeHandleWidget
@@ -20,6 +20,8 @@ MAX_GRID_MAKER_IMAGES = 60
 PREVIEW_MAX_WORKERS = 4
 PREVIEW_MAX_SIDE = 1024
 SOURCE_PREVIEW_CAP = 500
+MIN_PREVIEW_ZOOM = 0.1
+MAX_PREVIEW_ZOOM = 8.0
 
 
 @functools.lru_cache(maxsize=32)
@@ -456,6 +458,207 @@ def build_image_grid(
     return sheet
 
 
+class _GridPreviewCanvas(QWidget):
+    """Interactive preview widget with cursor-anchored wheel zoom and grab-to-pan."""
+
+    zoomChanged = Signal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pixmap: QPixmap | None = None
+        self._zoom: float = 1.0
+        self._pan: QPointF = QPointF(0.0, 0.0)
+        self._panning: bool = False
+        self._last_mouse_pos: QPoint = QPoint()
+
+        self.setMinimumSize(320, 280)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def set_preview_pixmap(self, pixmap: QPixmap | None, preserve_view: bool = True):
+        old_pixmap = self._pixmap
+        self._pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        if self._pixmap is None:
+            self._zoom = 1.0
+            self._pan = QPointF(0.0, 0.0)
+            self.zoomChanged.emit(self._zoom)
+            self.update()
+            return
+
+        if not preserve_view or old_pixmap is None or old_pixmap.isNull():
+            self.reset_view()
+        else:
+            self._clamp_pan()
+            self.update()
+
+    def clear_preview(self):
+        self._pixmap = None
+        self._panning = False
+        self._zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.zoomChanged.emit(self._zoom)
+        self.update()
+
+    def zoom_level(self) -> float:
+        return self._zoom
+
+    def _fit_scale(self) -> float:
+        if self._pixmap is None or self._pixmap.isNull():
+            return 1.0
+        avail_w = max(16.0, float(self.width() - 8))
+        avail_h = max(16.0, float(self.height() - 8))
+        pw = max(1.0, float(self._pixmap.width()))
+        ph = max(1.0, float(self._pixmap.height()))
+        return min(avail_w / pw, avail_h / ph)
+
+    def reset_view(self):
+        self._zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self.zoomChanged.emit(self._zoom)
+        self.update()
+
+    def step_zoom(self, factor: float, anchor: QPointF | None = None):
+        if self._pixmap is None or self._pixmap.isNull():
+            return
+        new_zoom = max(MIN_PREVIEW_ZOOM, min(MAX_PREVIEW_ZOOM, self._zoom * factor))
+        if abs(new_zoom - self._zoom) < 1e-5:
+            return
+
+        if anchor is None:
+            anchor = QPointF(self.width() / 2.0, self.height() / 2.0)
+
+        center = QPointF(self.width() / 2.0, self.height() / 2.0)
+        # Convert cursor screen offset relative to widget center into image-space offset
+        old_scale = self._fit_scale() * self._zoom
+        new_scale = self._fit_scale() * new_zoom
+        if old_scale > 1e-6:
+            rel = anchor - center - self._pan
+            img_pt = rel / old_scale
+            self._pan = anchor - center - img_pt * new_scale
+
+        self._zoom = new_zoom
+        self._clamp_pan()
+        self.zoomChanged.emit(self._zoom)
+        self.update()
+
+    def _clamp_pan(self):
+        if self._pixmap is None or self._pixmap.isNull():
+            self._pan = QPointF(0.0, 0.0)
+            return
+        scale = self._fit_scale() * self._zoom
+        disp_w = self._pixmap.width() * scale
+        disp_h = self._pixmap.height() * scale
+        view_w = float(self.width())
+        view_h = float(self.height())
+
+        max_x = max(0.0, (disp_w - view_w) / 2.0 + view_w * 0.35)
+        max_y = max(0.0, (disp_h - view_h) / 2.0 + view_h * 0.35)
+        if disp_w <= view_w:
+            max_x = max(24.0, (view_w - disp_w) * 0.25)
+        if disp_h <= view_h:
+            max_y = max(24.0, (view_h - disp_h) * 0.25)
+
+        clamped_x = max(-max_x, min(max_x, self._pan.x()))
+        clamped_y = max(-max_y, min(max_y, self._pan.y()))
+        self._pan = QPointF(clamped_x, clamped_y)
+
+    def wheelEvent(self, event):
+        if self._pixmap is None or self._pixmap.isNull():
+            super().wheelEvent(event)
+            return
+        delta_y = event.angleDelta().y()
+        if delta_y == 0:
+            delta_y = event.pixelDelta().y()
+        if delta_y != 0:
+            factor = 1.15 if delta_y > 0 else (1.0 / 1.15)
+            pos = event.position() if hasattr(event, "position") else QPointF(event.pos())
+            self.step_zoom(factor, anchor=pos)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._pixmap is not None and not self._pixmap.isNull():
+            self._panning = True
+            self._last_mouse_pos = event.pos()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._panning and (event.buttons() & Qt.MouseButton.LeftButton):
+            delta = event.pos() - self._last_mouse_pos
+            self._last_mouse_pos = event.pos()
+            self._pan += QPointF(float(delta.x()), float(delta.y()))
+            self._clamp_pan()
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._panning:
+            self._panning = False
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.reset_view()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._clamp_pan()
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.fillRect(self.rect(), QColor("#05070a"))
+
+        if self._pixmap is None or self._pixmap.isNull():
+            painter.setPen(QColor("#64748b"))
+            painter.setFont(QFont("sans-serif", 10))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No preview")
+            painter.end()
+            return
+
+        scale = self._fit_scale() * self._zoom
+        disp_w = self._pixmap.width() * scale
+        disp_h = self._pixmap.height() * scale
+        left = (self.width() - disp_w) / 2.0 + self._pan.x()
+        top = (self.height() - disp_h) / 2.0 + self._pan.y()
+        target_rect = QRectF(left, top, disp_w, disp_h)
+        source_rect = QRectF(0.0, 0.0, float(self._pixmap.width()), float(self._pixmap.height()))
+        painter.drawPixmap(target_rect, self._pixmap, source_rect)
+
+        # Subtle zoom badge in bottom-right corner
+        zoom_pct = int(round(self._zoom * 100))
+        badge_text = f"{zoom_pct}%  (Wheel: Zoom, Drag: Pan, DblClick: Fit)"
+        b_font = QFont("sans-serif", 9)
+        painter.setFont(b_font)
+        fm = painter.fontMetrics()
+        bw = fm.horizontalAdvance(badge_text) + 16
+        bh = fm.height() + 10
+        bx = max(6, self.width() - bw - 8)
+        by = max(6, self.height() - bh - 8)
+        badge_rect = QRectF(bx, by, bw, bh)
+        painter.setPen(QPen(QColor("#1e293b"), 1))
+        painter.setBrush(QColor(13, 19, 33, 215))
+        painter.drawRoundedRect(badge_rect, 4, 4)
+        painter.setPen(QColor("#cbd5e1"))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+        painter.end()
+
+
 class _PreviewSignals(QObject):
     progress = Signal(int, int, str)
     finished = Signal(int, object, int, int, int, int)
@@ -507,7 +710,7 @@ class _PreviewRenderTask(QRunnable):
                 max_preview_side=PREVIEW_MAX_SIDE,
                 source_cache=self.source_cache,
                 cell_cache=self.cell_cache,
-                cache_lock=self.cache_lock,
+                cache_lock=self._cache_lock_or_param(),
                 max_workers=PREVIEW_MAX_WORKERS,
                 is_cancelled=self.cancel_check,
                 on_progress=_emit_prog,
@@ -519,15 +722,19 @@ class _PreviewRenderTask(QRunnable):
             return
         try:
             self.signals.finished.emit(
-            self.req_id,
-            pil_img,
-            self.params["full_w"],
-            self.params["full_h"],
-            self.params["columns"],
-            self.params["eff_rows"],
-        )
+                self.req_id,
+                pil_img,
+                self.params["full_w"],
+                self.params["full_h"],
+                self.params["columns"],
+                self.params["eff_rows"],
+            )
         except RuntimeError:
             pass
+
+    def _cache_lock_or_param(self):
+        return self.cache_lock
+
 
 def _style_combobox_popup(combo: QComboBox):
     view = QListView(combo)
@@ -551,8 +758,6 @@ def _style_combobox_popup(combo: QComboBox):
         }
     """)
     combo.setView(view)
-
-
 
 
 def _compute_smart_cell_size(image_paths: list[str], base_side: int = 512, ratio_tol: float = 0.02) -> tuple[int, int]:
@@ -611,6 +816,7 @@ class MakeGridDialog(QDialog, WindowDragHandler):
         self._thread_pool.setMaxThreadCount(2)
         self._preview_request_id: int = 0
         self._closing: bool = False
+        self._last_grid_dims: tuple[int, int, int, int] | None = None
         self.saved_path: str | None = None
 
         self.setMinimumSize(860, 560)
@@ -654,9 +860,9 @@ class MakeGridDialog(QDialog, WindowDragHandler):
             self._thread_pool.clear()
             self._thread_pool.waitForDone(3000)
         self._raw_preview_pixmap = None
-        if hasattr(self, "lbl_preview") and self.lbl_preview is not None:
+        if hasattr(self, "preview_canvas") and self.preview_canvas is not None:
             try:
-                self.lbl_preview.clear()
+                self.preview_canvas.clear_preview()
             except Exception:
                 pass
         with self._cache_lock:
@@ -914,7 +1120,7 @@ class MakeGridDialog(QDialog, WindowDragHandler):
         p_layout.setSpacing(6)
 
         meta_row = QHBoxLayout()
-        meta_row.setSpacing(8)
+        meta_row.setSpacing(6)
         self.lbl_preview_meta = QLabel("Preview")
         self.lbl_preview_meta.setStyleSheet("color: #94a3b8; font-size: 11px; border: none; background: transparent;")
         meta_row.addWidget(self.lbl_preview_meta, stretch=1)
@@ -923,19 +1129,53 @@ class MakeGridDialog(QDialog, WindowDragHandler):
         self.progress_bar.setObjectName("RenderProgressBar")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setFixedWidth(210)
+        self.progress_bar.setFixedWidth(180)
         self.progress_bar.setFormat("Rendering... %p%")
         self.progress_bar.setVisible(False)
         meta_row.addWidget(self.progress_bar)
 
+        zoom_btn_style = """
+                    QPushButton {
+                        background-color: #131c31;
+                        color: #e2e8f0;
+                        border: 1px solid #1e293b;
+                        border-radius: 5px;
+                        padding: 2px 6px;
+                        font-size: 11px;
+                    }
+                    QPushButton:hover {
+                        background-color: #1e293b;
+                        border-color: #334155;
+                    }
+                """
+
+        self.btn_zoom_out = QPushButton("-")
+        self.btn_zoom_out.setStyleSheet(zoom_btn_style)
+        self.btn_zoom_out.setFixedSize(26, 24)
+        self.btn_zoom_out.setToolTip("Zoom Out")
+        self.btn_zoom_out.clicked.connect(lambda: self.preview_canvas.step_zoom(1.0 / 1.2))
+        meta_row.addWidget(self.btn_zoom_out)
+
+        self.btn_zoom_reset = QPushButton("100%")
+        self.btn_zoom_reset.setStyleSheet(zoom_btn_style)
+        self.btn_zoom_reset.setMinimumWidth(46)
+        self.btn_zoom_reset.setFixedHeight(24)
+        self.btn_zoom_reset.setToolTip("Fit to Preview (Double-click canvas)")
+        self.btn_zoom_reset.clicked.connect(self._on_reset_preview_zoom)
+        meta_row.addWidget(self.btn_zoom_reset)
+
+        self.btn_zoom_in = QPushButton("+")
+        self.btn_zoom_in.setStyleSheet(zoom_btn_style)
+        self.btn_zoom_in.setFixedSize(26, 24)
+        self.btn_zoom_in.setToolTip("Zoom In")
+        self.btn_zoom_in.clicked.connect(lambda: self.preview_canvas.step_zoom(1.2))
+        meta_row.addWidget(self.btn_zoom_in)
+
         p_layout.addLayout(meta_row)
 
-        self.lbl_preview = QLabel()
-        self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.lbl_preview.setMinimumSize(320, 280)
-        self.lbl_preview.setStyleSheet("border: none; background: transparent;")
-        p_layout.addWidget(self.lbl_preview, stretch=1)
+        self.preview_canvas = _GridPreviewCanvas(self)
+        self.preview_canvas.zoomChanged.connect(self._on_preview_zoom_changed)
+        p_layout.addWidget(self.preview_canvas, stretch=1)
 
         body_layout.addWidget(preview_panel, stretch=1)
         root_layout.addLayout(body_layout, stretch=1)
@@ -957,6 +1197,14 @@ class MakeGridDialog(QDialog, WindowDragHandler):
         root_layout.addLayout(footer)
         outer.addWidget(self.container)
 
+    def _on_preview_zoom_changed(self, zoom_val: float):
+        if hasattr(self, "btn_zoom_reset") and self.btn_zoom_reset is not None:
+            self.btn_zoom_reset.setText(f"{int(round(zoom_val * 100))}%")
+
+    def _on_reset_preview_zoom(self):
+        if hasattr(self, "preview_canvas") and self.preview_canvas is not None:
+            self.preview_canvas.reset_view()
+
     def _set_rendering_state(self, active: bool, pct: int = 0, status_text: str = ""):
         if not hasattr(self, "progress_bar") or self.progress_bar is None:
             return
@@ -969,8 +1217,8 @@ class MakeGridDialog(QDialog, WindowDragHandler):
             self.progress_bar.setValue(100)
             self.progress_bar.setVisible(False)
 
-    def _is_inside_dropdown_popup(self, event) -> bool:
-        """Returns True when an event comes from or occurs while a combo popup is active."""
+    def _is_inside_dropdown_or_canvas(self, event) -> bool:
+        """Returns True when an event comes from or occurs over a combo popup or preview canvas."""
         for combo in (getattr(self, "cmb_fit", None), getattr(self, "cmb_labels", None)):
             if combo is None:
                 continue
@@ -980,7 +1228,7 @@ class MakeGridDialog(QDialog, WindowDragHandler):
         pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
         child = self.childAt(pos)
         while child is not None:
-            if isinstance(child, (QComboBox, QListView)):
+            if child is getattr(self, "preview_canvas", None) or isinstance(child, (QComboBox, QListView)):
                 return True
             child = child.parentWidget()
         return False
@@ -1100,35 +1348,21 @@ class MakeGridDialog(QDialog, WindowDragHandler):
         self._set_rendering_state(False)
         if pil_preview is None:
             return
+        dims = (full_w, full_h, cols, eff_rows)
+        keep_view = self._last_grid_dims == dims
+        self._last_grid_dims = dims
         self._raw_preview_pixmap = _pil_to_qpixmap(pil_preview)
         self.lbl_preview_meta.setText(f"Output: {full_w} × {full_h} px | {cols}×{eff_rows} grid")
-        self._apply_scaled_preview()
-
-    def _apply_scaled_preview(self):
-        if self._raw_preview_pixmap is None or self._raw_preview_pixmap.isNull():
-            return
-        target_w = max(64, self.lbl_preview.width() - 4)
-        target_h = max(64, self.lbl_preview.height() - 4)
-        scaled = self._raw_preview_pixmap.scaled(
-            target_w,
-            target_h,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.lbl_preview.setPixmap(scaled)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._apply_scaled_preview()
+        self.preview_canvas.set_preview_pixmap(self._raw_preview_pixmap, preserve_view=keep_view)
 
     def mousePressEvent(self, event):
-        if self._is_inside_dropdown_popup(event):
+        if self._is_inside_dropdown_or_canvas(event):
             super().mousePressEvent(event)
             return
         self.handle_mouse_press(self, event)
 
     def mouseMoveEvent(self, event):
-        if self._is_inside_dropdown_popup(event):
+        if self._is_inside_dropdown_or_canvas(event):
             super().mouseMoveEvent(event)
             return
         self.handle_mouse_move(self, event)
@@ -1223,6 +1457,115 @@ class MakeGridDialog(QDialog, WindowDragHandler):
         self.accept()
 
 
+def _sort_selected_paths_for_window(selected_paths: list[str], main_window) -> list[str]:
+    """Orders selected file paths according to the main window's active sort criteria and direction."""
+    if not selected_paths or main_window is None:
+        return list(selected_paths or [])
+
+    items_by_path = getattr(main_window, "items_by_path", None) or {}
+    loaded_items = getattr(main_window, "loaded_items", None) or []
+
+    # Build a lookup from normalized/raw path and basename to item dict
+    item_lookup: dict[str, dict] = {}
+    for it in loaded_items:
+        if not isinstance(it, dict):
+            continue
+        fp = it.get("file_path")
+        if fp:
+            item_lookup[fp] = it
+            try:
+                item_lookup[os.path.normcase(os.path.abspath(fp))] = it
+            except Exception:
+                pass
+    for k, v in items_by_path.items():
+        if isinstance(k, str) and isinstance(v, dict):
+            item_lookup[k] = v
+            try:
+                item_lookup[os.path.normcase(os.path.abspath(k))] = v
+            except Exception:
+                pass
+
+    order_index: dict[str, int] = {}
+    for idx, it in enumerate(loaded_items):
+        if isinstance(it, dict) and it.get("file_path"):
+            fp = it["file_path"]
+            order_index.setdefault(fp, idx)
+            try:
+                order_index.setdefault(os.path.normcase(os.path.abspath(fp)), idx)
+            except Exception:
+                pass
+
+    def _get_item(p: str) -> dict:
+        if p in item_lookup:
+            return item_lookup[p]
+        try:
+            norm = os.path.normcase(os.path.abspath(p))
+            if norm in item_lookup:
+                return item_lookup[norm]
+        except Exception:
+            pass
+        return {}
+
+    def _get_grid_pos(p: str) -> int:
+        if p in order_index:
+            return order_index[p]
+        try:
+            norm = os.path.normcase(os.path.abspath(p))
+            if norm in order_index:
+                return order_index[norm]
+        except Exception:
+            pass
+        return len(order_index)
+
+    crit = str(getattr(main_window, "current_sort_criteria", "name") or "name").strip().lower()
+    rev = bool(getattr(main_window, "sort_reverse", False))
+    nat_key_fn = getattr(main_window, "_natural_name_key", None)
+
+    def _name_sort_key(p: str):
+        it = _get_item(p)
+        name = (it.get("filename") or os.path.basename(p) or "").lower()
+        if callable(nat_key_fn):
+            try:
+                return nat_key_fn(name)
+            except Exception:
+                pass
+        return name
+
+    def _mtime_sort_key(p: str) -> float:
+        it = _get_item(p)
+        if "mtime" in it and it["mtime"] is not None:
+            try:
+                return float(it["mtime"])
+            except (TypeError, ValueError):
+                pass
+        try:
+            return float(os.stat(p).st_mtime)
+        except OSError:
+            return 0.0
+
+    def _size_sort_key(p: str) -> int:
+        it = _get_item(p)
+        if "size" in it and it["size"] is not None:
+            try:
+                return int(it["size"])
+            except (TypeError, ValueError):
+                pass
+        try:
+            return int(os.stat(p).st_size)
+        except OSError:
+            return 0
+
+    if crit == "date":
+        # Match main window's date sort convention (newest first by default when rev is False)
+        return sorted(selected_paths, key=lambda p: (-_mtime_sort_key(p), _name_sort_key(p)), reverse=rev)
+    if crit == "size":
+        return sorted(selected_paths, key=lambda p: (_size_sort_key(p), _name_sort_key(p)), reverse=rev)
+    if crit in ("grid", "loaded", "custom"):
+        return sorted(selected_paths, key=_get_grid_pos, reverse=rev)
+
+    return sorted(selected_paths, key=_name_sort_key, reverse=rev)
+
+
 def open_make_grid_dialog(main_window):
     """Opens MakeGridDialog only when 1 to MAX_GRID_MAKER_IMAGES images are selected."""
     if main_window is None:
@@ -1245,6 +1588,8 @@ def open_make_grid_dialog(main_window):
         if hasattr(main_window, "set_status"):
             main_window.set_status(f"Make Grid: select {MAX_GRID_MAKER_IMAGES} or fewer images.")
         return
+
+    selected = _sort_selected_paths_for_window(selected, main_window)
 
     default_dir = getattr(main_window, "current_folder", "") or os.path.dirname(selected[0])
     dlg = MakeGridDialog(selected, default_dir=default_dir, parent=main_window)

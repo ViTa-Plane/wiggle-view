@@ -698,6 +698,18 @@ class FolderSyncController:
                             self._watcher_debounce_timer.start(200)
                     else:
                         self._empty_read_retries = 0
+                        removed_image_paths = [
+                            os.path.abspath(it["file_path"])
+                            for it in (self.win.loaded_items or ())
+                            if it.get("file_path") and not (isinstance(it, dict) and it.get("is_folder"))
+                        ]
+                        self.win.loaded_items = [
+                            it for it in (self.win.loaded_items or ())
+                            if isinstance(it, dict) and it.get("is_folder")
+                        ]
+                        if hasattr(self.win.workspace_grid, "pixmap_cache"):
+                            for rp in removed_image_paths:
+                                self.win.workspace_grid.pixmap_cache.pop(rp, None)
                         grid = getattr(self.win, "workspace_grid", None)
                         self._force_full_layout_and_card_refresh(grid)
                     break

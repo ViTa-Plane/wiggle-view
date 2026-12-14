@@ -470,6 +470,21 @@ class DirectoryBrowserPanel(QFrame):
         else:
             event.ignore()
 
+    def _is_valid_drop_source(self, src_path: str, target_folder: str) -> bool:
+        if not src_path or not target_folder:
+            return False
+        abs_src = os.path.abspath(src_path)
+        abs_dst = os.path.abspath(target_folder)
+        if not os.path.exists(abs_src) or not os.path.isdir(abs_dst):
+            return False
+        if os.path.isdir(abs_src):
+            norm_src = os.path.normcase(abs_src)
+            norm_dst = os.path.normcase(abs_dst)
+            # Prevent dropping a folder onto itself or inside its own subtree
+            if norm_src == norm_dst or norm_dst.startswith(norm_src + os.sep):
+                return False
+        return True
+
     def _tree_drag_move(self, event):
         if not event.mimeData().hasUrls():
             event.ignore()
@@ -480,10 +495,14 @@ class DirectoryBrowserPanel(QFrame):
         if index.isValid():
             target_path = self.fs_model.filePath(index)
             if os.path.isdir(target_path):
-                self.tree_view.setCurrentIndex(index)
-                event.setDropAction(self._desired_drop_action(event))
-                event.accept()
-                return
+                local_paths = [
+                    u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()
+                ]
+                if any(self._is_valid_drop_source(p, target_path) for p in local_paths):
+                    self.tree_view.setCurrentIndex(index)
+                    event.setDropAction(self._desired_drop_action(event))
+                    event.accept()
+                    return
         event.ignore()
 
     def _tree_drop(self, event):
@@ -505,7 +524,7 @@ class DirectoryBrowserPanel(QFrame):
         src_paths = [
             url.toLocalFile()
             for url in event.mimeData().urls()
-            if url.isLocalFile() and os.path.isfile(url.toLocalFile())
+            if url.isLocalFile() and self._is_valid_drop_source(url.toLocalFile(), target_folder)
         ]
         if src_paths:
             action = self._desired_drop_action(event)
@@ -514,7 +533,6 @@ class DirectoryBrowserPanel(QFrame):
             self.files_dropped_on_folder.emit(src_paths, target_folder)
         else:
             event.ignore()
-
 
 class LeftToolboxPanel(QFrame):
     """Left navigation panel containing action buttons and app shortcuts."""

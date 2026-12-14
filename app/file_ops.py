@@ -17,10 +17,11 @@ from .helpers import (
 from .widgets import WindowDragHandler, TitleBar
 
 _ARCHIVE_PAGE_EXTS = (".cbz", ".cbr")
+_VALID_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 
 
 def build_rename_plan(paths, pattern: str, start_index: int = 1, pad_width: int = 0, lowercase_ext: bool = False):
-    """Computes collision-safe rename operations for single or multiple files.
+    """Computes collision-safe rename operations for single or multiple files or folders.
 
     Returns a list of dicts:
     {
@@ -29,6 +30,7 @@ def build_rename_plan(paths, pattern: str, start_index: int = 1, pad_width: int 
         "dst": candidate_abs,
         "new_name": os.path.basename(candidate_abs),
         "changed": bool,
+        "is_dir": bool,
     }
     """
     unique_paths = []
@@ -37,7 +39,7 @@ def build_rename_plan(paths, pattern: str, start_index: int = 1, pad_width: int 
         if not p:
             continue
         abs_p = os.path.abspath(p)
-        if abs_p not in seen and os.path.isfile(abs_p):
+        if abs_p not in seen and os.path.exists(abs_p):
             seen.add(abs_p)
             unique_paths.append(abs_p)
 
@@ -45,31 +47,52 @@ def build_rename_plan(paths, pattern: str, start_index: int = 1, pad_width: int 
         return []
 
     is_batch = len(unique_paths) > 1
+    all_dirs = all(os.path.isdir(p) for p in unique_paths)
     raw_pattern = (pattern or "").strip()
     if not raw_pattern:
-        raw_pattern = "image_{n}" if is_batch else os.path.splitext(os.path.basename(unique_paths[0]))[0]
+        if is_batch:
+            raw_pattern = "folder_{n}" if all_dirs else "image_{n}"
+        else:
+            p0 = unique_paths[0]
+            base0 = os.path.basename(p0)
+            raw_pattern = base0 if os.path.isdir(p0) else os.path.splitext(base0)[0]
 
-    effective_pad = max(1, int(pad_width)) if int(pad_width or 0) > 0 else (max(2, len(str(len(unique_paths) + int(start_index)))) if is_batch else 1)
+    effective_pad = (
+        max(1, int(pad_width))
+        if int(pad_width or 0) > 0
+        else (max(2, len(str(len(unique_paths) + int(start_index)))) if is_batch else 1)
+    )
     all_selected_lower = {os.path.normcase(p) for p in unique_paths}
     reserved_targets = set()
     plan = []
 
     for offset, src_abs in enumerate(unique_paths):
+        is_dir = os.path.isdir(src_abs)
         idx = int(start_index) + offset
         num_str = f"{idx:0{effective_pad}d}"
         parent_dir = os.path.dirname(src_abs)
         orig_name = os.path.basename(src_abs)
-        orig_stem, raw_ext = os.path.splitext(orig_name)
-        ext = raw_ext.lower() if lowercase_ext else raw_ext
-        clean_ext = raw_ext.lstrip(".")
-        safe_orig = sanitize_filename_component(orig_stem, fallback="image")
+
+        if is_dir:
+            orig_stem = orig_name
+            ext = ""
+            clean_ext = ""
+            safe_orig = sanitize_filename_component(orig_name, fallback="folder")
+        else:
+            orig_stem, raw_ext = os.path.splitext(orig_name)
+            ext = raw_ext.lower() if lowercase_ext else raw_ext
+            clean_ext = raw_ext.lstrip(".")
+            safe_orig = sanitize_filename_component(orig_stem, fallback="image")
 
         if not is_batch:
-            entered_stem, entered_ext = os.path.splitext(raw_pattern)
-            if entered_ext.lower() == raw_ext.lower() and entered_stem:
-                target_stem = sanitize_filename_component(entered_stem, fallback=orig_stem)
+            if is_dir:
+                target_stem = sanitize_filename_component(raw_pattern, fallback=safe_orig)
             else:
-                target_stem = sanitize_filename_component(raw_pattern, fallback=orig_stem)
+                entered_stem, entered_ext = os.path.splitext(raw_pattern)
+                if entered_ext.lower() == raw_ext.lower() and entered_stem:
+                    target_stem = sanitize_filename_component(entered_stem, fallback=orig_stem)
+                else:
+                    target_stem = sanitize_filename_component(raw_pattern, fallback=orig_stem)
         else:
             has_counter = bool(re.search(r"\{(n|index)\}", raw_pattern, flags=re.IGNORECASE))
             rendered = re.sub(r"\{n\}|\{index\}", num_str, raw_pattern, flags=re.IGNORECASE)
@@ -77,15 +100,17 @@ def build_rename_plan(paths, pattern: str, start_index: int = 1, pad_width: int 
             rendered = re.sub(r"\{ext\}", clean_ext, rendered, flags=re.IGNORECASE)
             if not has_counter:
                 rendered = f"{rendered}_{num_str}"
-            target_stem = sanitize_filename_component(rendered, fallback=f"image_{num_str}")
+            fallback_stem = f"folder_{num_str}" if is_dir else f"image_{num_str}"
+            target_stem = sanitize_filename_component(rendered, fallback=fallback_stem)
 
         candidate_name = f"{target_stem}{ext}"
         candidate_abs = os.path.abspath(os.path.join(parent_dir, candidate_name))
         if os.path.commonpath([parent_dir, candidate_abs]) != parent_dir:
-            candidate_abs = os.path.abspath(os.path.join(parent_dir, f"{sanitize_filename_component(target_stem, fallback='image')}_{num_str}{ext}"))
+            fb = "folder" if is_dir else "image"
+            candidate_abs = os.path.abspath(
+                os.path.join(parent_dir, f"{sanitize_filename_component(target_stem, fallback=fb)}_{num_str}{ext}")
+            )
 
-        # If the computed target matches this exact source file, keep it without
-        # appending a collision suffix; only suffix when colliding with another file.
         if os.path.normcase(candidate_abs) != os.path.normcase(src_abs):
             counter = 1
             while True:
@@ -106,24 +131,30 @@ def build_rename_plan(paths, pattern: str, start_index: int = 1, pad_width: int 
             "dst": candidate_abs,
             "new_name": final_name,
             "changed": changed,
+            "is_dir": is_dir,
         })
 
     return plan
 
 
 class RenamePreviewDialog(QDialog, WindowDragHandler):
-    """Borderless rename & batch-rename dialog matching SettingsDialog styling with live Old Name -> New Name preview."""
+    """Borderless rename & batch-rename dialog for files and folders with live Old Name -> New Name preview."""
 
     def __init__(self, paths, parent=None):
         super().__init__(parent)
         WindowDragHandler.__init__(self)
-        self.paths = [os.path.abspath(p) for p in (paths or []) if p and os.path.isfile(p)]
+        self.paths = [os.path.abspath(p) for p in (paths or []) if p and os.path.exists(p)]
         self.is_batch = len(self.paths) > 1
+        self.all_dirs = bool(self.paths) and all(os.path.isdir(p) for p in self.paths)
         self._result_plan = []
 
-        self.setWindowTitle("Batch Rename Preview" if self.is_batch else "Rename File")
+        if self.is_batch:
+            title = "Batch Rename Folders" if self.all_dirs else "Batch Rename Preview"
+        else:
+            title = "Rename Folder" if self.all_dirs else "Rename File"
+        self.setWindowTitle(title)
         self.resize(780 if self.is_batch else 640, 500 if self.is_batch else 440)
-        self.setMinimumSize(540 if self.is_batch else 540, 420 if self.is_batch else 410)
+        self.setMinimumSize(540, 420 if self.is_batch else 410)
         self.setWindowFlags(
             Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint | Qt.WindowSystemMenuHint
         )
@@ -239,12 +270,15 @@ class RenamePreviewDialog(QDialog, WindowDragHandler):
         container_layout.setContentsMargins(16, 16, 16, 16)
         container_layout.setSpacing(12)
 
-        title_text = "Batch Rename Preview" if self.is_batch else "Rename File"
+        if self.is_batch:
+            title_text = "Batch Rename Folders" if self.all_dirs else "Batch Rename Preview"
+        else:
+            title_text = "Rename Folder" if self.all_dirs else "Rename File"
         container_layout.addWidget(TitleBar(title_text, self, show_min_max=False))
 
         if self.is_batch:
             help_lbl = QLabel(
-                "Tokens: <b>{n}</b> (sequence number), <b>{name}</b> (original stem), <b>{ext}</b> (extension). "
+                "Tokens: <b>{n}</b> (sequence number), <b>{name}</b> (original name/stem), <b>{ext}</b> (extension). "
                 "If <b>{n}</b> is omitted, a counter is appended automatically."
             )
             help_lbl.setWordWrap(True)
@@ -256,11 +290,12 @@ class RenamePreviewDialog(QDialog, WindowDragHandler):
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
         if not self.is_batch:
-            stem, _ = os.path.splitext(os.path.basename(self.paths[0]))
-            default_pattern = stem
-            label_text = "New filename:"
+            p0 = self.paths[0]
+            base0 = os.path.basename(p0)
+            default_pattern = base0 if os.path.isdir(p0) else os.path.splitext(base0)[0]
+            label_text = "New folder name:" if self.all_dirs else "New filename:"
         else:
-            default_pattern = "image_{n}"
+            default_pattern = "folder_{n}" if self.all_dirs else "image_{n}"
             label_text = "Name pattern:"
 
         self.pattern_edit = QLineEdit(default_pattern)
@@ -295,7 +330,10 @@ class RenamePreviewDialog(QDialog, WindowDragHandler):
             self.start_spin.hide()
             self.pad_spin.hide()
 
-        options_row.addWidget(self.lower_ext_chk)
+        if self.all_dirs:
+            self.lower_ext_chk.hide()
+        else:
+            options_row.addWidget(self.lower_ext_chk)
         options_row.addStretch()
         form.addRow("Options:", options_row)
 
@@ -322,13 +360,19 @@ class RenamePreviewDialog(QDialog, WindowDragHandler):
         btn_row.addStretch()
 
         self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setAutoDefault(False)
+        self.cancel_btn.setDefault(False)
         self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_btn.clicked.connect(self.reject)
 
         self.apply_btn = QPushButton("Apply Rename")
         self.apply_btn.setObjectName("primaryBtn")
+        self.apply_btn.setAutoDefault(True)
+        self.apply_btn.setDefault(True)
         self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.apply_btn.clicked.connect(self.accept)
+
+        self.pattern_edit.returnPressed.connect(self._on_return_pressed)
 
         btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.apply_btn)
@@ -370,15 +414,29 @@ class RenamePreviewDialog(QDialog, WindowDragHandler):
             self.table.setItem(row_idx, 1, new_item)
             self.table.setItem(row_idx, 2, status_item)
 
-        self.summary_label.setText(f"Ready to rename {changed_count} of {len(plan)} file(s).")
+        unit_label = "folder(s)" if self.all_dirs else "item(s)"
+        self.summary_label.setText(f"Ready to rename {changed_count} of {len(plan)} {unit_label}.")
         self.apply_btn.setEnabled(changed_count > 0)
+
+    def _on_return_pressed(self):
+        self._refresh_preview()
+        if self.apply_btn.isEnabled():
+            self.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)):
+                self._on_return_pressed()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def get_rename_plan(self):
         return [entry for entry in self._result_plan if entry.get("changed")]
 
 
 class FileOperationsController:
-    """Handles clipboard copy/cut/paste, drag-and-drop move/copy, staged deletes, renames, and undo/redo."""
+    """Handles clipboard copy/cut/paste, drag-and-drop move/copy, staged deletes, renames, and undo/redo for files & folders."""
 
     def __init__(self, win, settings_file="settings.json"):
         self.win = win
@@ -436,12 +494,28 @@ class FileOperationsController:
         win = self.win
         if win is None:
             return
+        if hasattr(win, "folder_view") and win.folder_view is not None:
+            if hasattr(win.folder_view, "_archive_member_cache"):
+                win.folder_view._archive_member_cache.clear()
+            if hasattr(win.folder_view, "_folder_preview_cache"):
+                win.folder_view._folder_preview_cache.clear()
+            if hasattr(win.folder_view, "_preview_cache"):
+                win.folder_view._preview_cache.clear()
+
         if hasattr(win, "_apply_folder_cards_if_enabled"):
             win._apply_folder_cards_if_enabled()
         if hasattr(win, "sort_loaded_items_quietly"):
             win.sort_loaded_items_quietly()
         if hasattr(win, "_apply_folder_cards_if_enabled"):
             win._apply_folder_cards_if_enabled()
+        if hasattr(win, "folder_view") and win.folder_view is not None:
+            if hasattr(win.folder_view, "_collect_folder_preview_images"):
+                for it in getattr(win, "loaded_items", []) or ():
+                    if isinstance(it, dict) and it.get("is_folder") and not it.get("is_archive"):
+                        fp = it.get("file_path") or it.get("folder_path") or ""
+                        if fp and os.path.isdir(fp) and not it.get("preview_images"):
+                            it["preview_images"] = win.folder_view._collect_folder_preview_images(fp)
+                            it["previews_resolved"] = True
         if hasattr(win, "rebuild_path_index"):
             win.rebuild_path_index()
 
@@ -480,7 +554,10 @@ class FileOperationsController:
                         ok, err = self._send_file_to_recycle_bin(staged_path)
                         if not ok:
                             try:
-                                os.remove(staged_path)
+                                if os.path.isdir(staged_path):
+                                    shutil.rmtree(staged_path, ignore_errors=True)
+                                else:
+                                    os.remove(staged_path)
                             except OSError:
                                 pass
         self._redo_stack.clear()
@@ -491,9 +568,15 @@ class FileOperationsController:
             self.win.folder_scan_cache.pop(d, None)
         if self.win.current_watched_dir:
             self.win.folder_scan_cache.pop(os.path.abspath(self.win.current_watched_dir), None)
+        if hasattr(self.win, "folder_view") and self.win.folder_view is not None:
+            if hasattr(self.win.folder_view, "_folder_preview_cache"):
+                self.win.folder_view._folder_preview_cache.clear()
+            if hasattr(self.win.folder_view, "_preview_cache"):
+                self.win.folder_view._preview_cache.clear()
+            if hasattr(self.win.folder_view, "refresh_folder_previews"):
+                self.win.folder_view.refresh_folder_previews(sorted(affected_dirs))
         self.win.folder_sync.perform_smooth_folder_sync()
-        if hasattr(self.win, "folder_view") and hasattr(self.win.folder_view, "refresh_folder_previews"):
-            self.win.folder_view.refresh_folder_previews(sorted(affected_dirs))
+        self._refresh_grid_after_file_op()
 
     def ensure_folder_in_watch_and_cache(self, folder_path):
         if not folder_path or not os.path.isdir(folder_path):
@@ -529,15 +612,18 @@ class FileOperationsController:
                     shutil.move(current_dst, orig_src)
                     affected.extend([orig_src, current_dst])
             self._redo_stack.append(action)
-            self.win.set_status(f"Undid move of {len(action['pairs'])} file(s).")
+            self.win.set_status(f"Undid move of {len(action['pairs'])} item(s).")
 
         elif op_type == "copy":
             for orig_src, copied_dst in reversed(action["pairs"]):
                 if os.path.exists(copied_dst):
-                    os.remove(copied_dst)
+                    if os.path.isdir(copied_dst):
+                        shutil.rmtree(copied_dst)
+                    else:
+                        os.remove(copied_dst)
                     affected.append(copied_dst)
             self._redo_stack.append(action)
-            self.win.set_status(f"Undid copy of {len(action['pairs'])} file(s).")
+            self.win.set_status(f"Undid copy of {len(action['pairs'])} item(s).")
 
         elif op_type == "delete":
             for orig_path, staged_path in reversed(action["pairs"]):
@@ -546,7 +632,7 @@ class FileOperationsController:
                     shutil.move(staged_path, orig_path)
                     affected.append(orig_path)
             self._redo_stack.append(action)
-            self.win.set_status(f"Restored {len(action['pairs'])} deleted file(s).")
+            self.win.set_status(f"Restored {len(action['pairs'])} deleted item(s).")
 
         elif op_type == "rename":
             staged_map = []
@@ -564,7 +650,7 @@ class FileOperationsController:
                     os.replace(tmp_path, orig_src)
                     affected.extend([tmp_path, orig_src])
             self._redo_stack.append(action)
-            self.win.set_status(f"Undid rename of {len(action['pairs'])} file(s).")
+            self.win.set_status(f"Undid rename of {len(action['pairs'])} item(s).")
 
         if self.win.current_watched_dir:
             self.win.folder_sync.sync_file_watcher_paths(self.win.current_watched_dir)
@@ -589,16 +675,19 @@ class FileOperationsController:
                     shutil.move(orig_src, target_dst)
                     affected.extend([orig_src, target_dst])
             self._undo_stack.append(action)
-            self.win.set_status(f"Redid move of {len(action['pairs'])} file(s).")
+            self.win.set_status(f"Redid move of {len(action['pairs'])} item(s).")
 
         elif op_type == "copy":
             for orig_src, target_dst in action["pairs"]:
                 if os.path.exists(orig_src):
                     os.makedirs(os.path.dirname(target_dst), exist_ok=True)
-                    shutil.copy2(orig_src, target_dst)
+                    if os.path.isdir(orig_src):
+                        shutil.copytree(orig_src, target_dst)
+                    else:
+                        shutil.copy2(orig_src, target_dst)
                     affected.append(target_dst)
             self._undo_stack.append(action)
-            self.win.set_status(f"Redid copy of {len(action['pairs'])} file(s).")
+            self.win.set_status(f"Redid copy of {len(action['pairs'])} item(s).")
 
         elif op_type == "delete":
             for orig_path, staged_path in action["pairs"]:
@@ -607,7 +696,7 @@ class FileOperationsController:
                     shutil.move(orig_path, staged_path)
                     affected.append(orig_path)
             self._undo_stack.append(action)
-            self.win.set_status(f"Redid delete of {len(action['pairs'])} file(s).")
+            self.win.set_status(f"Redid delete of {len(action['pairs'])} item(s).")
 
         elif op_type == "rename":
             staged_map = []
@@ -625,7 +714,7 @@ class FileOperationsController:
                     os.replace(tmp_path, target_dst)
                     affected.extend([tmp_path, target_dst])
             self._undo_stack.append(action)
-            self.win.set_status(f"Redid rename of {len(action['pairs'])} file(s).")
+            self.win.set_status(f"Redid rename of {len(action['pairs'])} item(s).")
 
         if self.win.current_watched_dir:
             self.win.folder_sync.sync_file_watcher_paths(self.win.current_watched_dir)
@@ -637,12 +726,12 @@ class FileOperationsController:
         seen = set()
         for p in writable_paths:
             abs_p = os.path.abspath(p)
-            if abs_p not in seen and os.path.isfile(abs_p):
+            if abs_p not in seen and os.path.exists(abs_p):
                 seen.add(abs_p)
                 unique_paths.append(abs_p)
 
         if not unique_paths:
-            self.win.set_status("Rename failed: No writable image(s) selected.")
+            self.win.set_status("Rename failed: No writable item(s) selected.")
             return
 
         dlg = RenamePreviewDialog(unique_paths, parent=self.win)
@@ -652,7 +741,7 @@ class FileOperationsController:
         planned_entries = dlg.get_rename_plan()
         planned_ops = [(entry["src"], entry["dst"]) for entry in planned_entries]
         if not planned_ops:
-            self.win.set_status("No files required renaming.")
+            self.win.set_status("No items required renaming.")
             return
 
         if self.win.current_watched_dir:
@@ -664,7 +753,7 @@ class FileOperationsController:
         temp_stages = []
         for src_abs, final_dst_abs in planned_ops:
             if not os.path.exists(src_abs):
-                failed_errors.append(f"{os.path.basename(src_abs)}: file missing")
+                failed_errors.append(f"{os.path.basename(src_abs)}: item missing")
                 continue
             tmp_path = os.path.join(
                 os.path.dirname(src_abs),
@@ -694,14 +783,31 @@ class FileOperationsController:
         if renamed_records:
             self.record_undo_action({"type": "rename", "pairs": renamed_records})
             old_to_new = {os.path.normcase(src): dst for src, dst in renamed_records}
+            renamed_dirs = [dst for _, dst in renamed_records if os.path.isdir(dst)]
+
+            if hasattr(self.win, "folder_view") and self.win.folder_view is not None:
+                if hasattr(self.win.folder_view, "_folder_preview_cache"):
+                    self.win.folder_view._folder_preview_cache.clear()
+                if hasattr(self.win.folder_view, "_preview_cache"):
+                    self.win.folder_view._preview_cache.clear()
 
             for item in self.win.loaded_items:
-                norm_fp = os.path.normcase(os.path.abspath(item.get("file_path", "")))
+                if not isinstance(item, dict):
+                    continue
+                fp = item.get("file_path") or item.get("folder_path") or ""
+                if not fp:
+                    continue
+                norm_fp = os.path.normcase(os.path.abspath(fp))
                 if norm_fp in old_to_new:
                     new_fp = old_to_new[norm_fp]
                     new_name = os.path.basename(new_fp)
-                    item["file_path"] = new_fp
+                    is_folder = bool(item.get("is_folder")) or os.path.isdir(new_fp)
+                    if "file_path" in item or not is_folder:
+                        item["file_path"] = new_fp
+                    if "folder_path" in item or is_folder:
+                        item["folder_path"] = new_fp
                     item["filename"] = new_name.lower()
+                    item["name"] = new_name
                     item["display_name"] = (new_name[:16] + "..") if len(new_name) > 18 else new_name
                     try:
                         st = os.stat(new_fp)
@@ -709,7 +815,15 @@ class FileOperationsController:
                         item["mtime"] = st.st_mtime
                     except OSError:
                         pass
-                    self.win.start_thumbnail_task(new_fp, self.win.scan_id)
+                    if is_folder and os.path.isdir(new_fp):
+                        item["previews_resolved"] = False
+                        item["preview_images"] = []
+                        if hasattr(self.win, "folder_view") and self.win.folder_view is not None:
+                            if hasattr(self.win.folder_view, "_collect_folder_preview_images"):
+                                item["preview_images"] = self.win.folder_view._collect_folder_preview_images(new_fp)
+                            item["previews_resolved"] = True
+                    elif not is_folder and os.path.isfile(new_fp):
+                        self.win.start_thumbnail_task(new_fp, self.win.scan_id)
 
             if hasattr(self.win.workspace_grid, "selected_file_paths"):
                 self.win.workspace_grid.selected_file_paths = {
@@ -719,7 +833,21 @@ class FileOperationsController:
 
             self._refresh_grid_after_file_op()
 
-            msg = f"Renamed {len(renamed_records)} file(s) (Ctrl+Z to undo)."
+            if renamed_dirs and hasattr(self.win, "folder_view") and self.win.folder_view is not None:
+                parent_dirs = sorted({os.path.dirname(d) for d in renamed_dirs if d})
+                if hasattr(self.win.folder_view, "refresh_folder_previews"):
+                    self.win.folder_view.refresh_folder_previews(parent_dirs)
+                for item in getattr(self.win, "loaded_items", []) or ():
+                    if isinstance(item, dict) and item.get("is_folder"):
+                        fp = item.get("file_path") or item.get("folder_path") or ""
+                        if fp and os.path.isdir(fp) and hasattr(self.win.folder_view, "_collect_folder_preview_images"):
+                            item["preview_images"] = self.win.folder_view._collect_folder_preview_images(fp)
+                            item["previews_resolved"] = True
+                if getattr(self.win, "workspace_grid", None) is not None:
+                    self.win.workspace_grid.set_cards(self.win.loaded_items)
+                    self.win.workspace_grid.update()
+
+            msg = f"Renamed {len(renamed_records)} item(s) (Ctrl+Z to undo)."
             if failed_errors:
                 msg += f" ({len(failed_errors)} failed)"
             self.win.set_status(msg)
@@ -740,7 +868,11 @@ class FileOperationsController:
             effective_paths = [os.path.abspath(p) for p in src_paths if p]
 
         target_abs = os.path.abspath(target_folder)
+        norm_target = os.path.normcase(target_abs)
         processed_records = []
+        moved_dir_keys = set()
+        moved_file_keys = set()
+        moved_file_paths = set()
 
         if self.win.current_watched_dir:
             self.win.file_watcher.removePaths(self.win.file_watcher.directories())
@@ -749,28 +881,51 @@ class FileOperationsController:
             src_abs = os.path.abspath(src)
             if not os.path.exists(src_abs):
                 continue
-            if not is_copy and os.path.dirname(src_abs) == target_abs:
+
+            is_dir = os.path.isdir(src_abs)
+            norm_src = os.path.normcase(src_abs)
+
+            if is_dir and (norm_src == norm_target or norm_target.startswith(norm_src + os.sep)):
+                continue
+
+            if not is_copy and os.path.normcase(os.path.dirname(src_abs)) == norm_target:
                 continue
 
             raw_name = os.path.basename(src_abs)
-            base, ext = os.path.splitext(raw_name)
-            safe_base = sanitize_filename_component(base, fallback="image")
-            safe_filename = f"{safe_base}{ext}"
-            dest_abs = os.path.abspath(os.path.join(target_abs, safe_filename))
-            if os.path.commonpath([target_abs, dest_abs]) != target_abs:
-                continue
-
-            suffix = "_"
-            counter = 1
-            while os.path.exists(dest_abs):
-                dest_abs = os.path.join(target_abs, f"{safe_base}{suffix}{counter:04d}{ext}")
-                counter += 1
+            if is_dir:
+                safe_name = sanitize_filename_component(raw_name, fallback="folder")
+                dest_abs = os.path.abspath(os.path.join(target_abs, safe_name))
+                if os.path.commonpath([target_abs, dest_abs]) != target_abs:
+                    continue
+                counter = 1
+                while os.path.exists(dest_abs):
+                    dest_abs = os.path.join(target_abs, f"{safe_name}_{counter:04d}")
+                    counter += 1
+            else:
+                base, ext = os.path.splitext(raw_name)
+                safe_base = sanitize_filename_component(base, fallback="image")
+                safe_filename = f"{safe_base}{ext}"
+                dest_abs = os.path.abspath(os.path.join(target_abs, safe_filename))
+                if os.path.commonpath([target_abs, dest_abs]) != target_abs:
+                    continue
+                counter = 1
+                while os.path.exists(dest_abs):
+                    dest_abs = os.path.join(target_abs, f"{safe_base}_{counter:04d}{ext}")
+                    counter += 1
 
             try:
                 if is_copy:
-                    shutil.copy2(src_abs, dest_abs)
+                    if is_dir:
+                        shutil.copytree(src_abs, dest_abs)
+                    else:
+                        shutil.copy2(src_abs, dest_abs)
                 else:
                     shutil.move(src_abs, dest_abs)
+                    if is_dir:
+                        moved_dir_keys.add(norm_src)
+                    else:
+                        moved_file_keys.add(norm_src)
+                        moved_file_paths.add(src_abs)
                 processed_records.append((src_abs, dest_abs))
             except Exception as e:
                 action_verb = "copy" if is_copy else "move"
@@ -784,23 +939,42 @@ class FileOperationsController:
             action_type = "copy" if is_copy else "move"
             action_past = "Copied" if is_copy else "Moved"
             self.record_undo_action({"type": action_type, "pairs": processed_records})
+
+            if not is_copy and (moved_file_keys or moved_dir_keys):
+                drop_keys = moved_file_keys | moved_dir_keys
+                self.win.loaded_items = [
+                    it for it in self.win.loaded_items
+                    if not (it.get("file_path") or it.get("folder_path"))
+                    or os.path.normcase(os.path.abspath(it.get("file_path") or it.get("folder_path"))) not in drop_keys
+                ]
+                if moved_file_paths and hasattr(self.win.workspace_grid, "pixmap_cache"):
+                    for mp in moved_file_paths:
+                        self.win.workspace_grid.pixmap_cache.pop(mp, None)
+
             self.win.folder_scan_cache.pop(target_abs, None)
             if self.win.current_watched_dir:
                 self.win.folder_scan_cache.pop(os.path.abspath(self.win.current_watched_dir), None)
+
+            if hasattr(self.win, "folder_view") and self.win.folder_view is not None:
+                self.win.folder_view._archive_member_cache.clear()
+                self.win.folder_view._folder_preview_cache.clear()
+                if hasattr(self.win.folder_view, "refresh_folder_previews"):
+                    folders = sorted(
+                        {d for d in ([target_abs] + [os.path.dirname(p) for p in effective_paths if p]) if d}
+                    )
+                    self.win.folder_view.refresh_folder_previews(folders)
+
             self.win.folder_sync.perform_smooth_folder_sync()
             self.refresh_target_folder_if_active(target_abs)
-            if hasattr(self.win, "folder_view") and hasattr(self.win.folder_view, "refresh_folder_previews"):
-                folders = sorted(
-                    {d for d in ([target_abs] + [os.path.dirname(p) for p in effective_paths if p]) if d}
-                )
-                self.win.folder_view.refresh_folder_previews(folders)
+            self._refresh_grid_after_file_op()
             self.win.set_status(
-                f"{action_past} {len(processed_records)} file(s) to {os.path.basename(target_abs)} (Ctrl+Z to undo)"
+                f"{action_past} {len(processed_records)} item(s) to {os.path.basename(target_abs)} (Ctrl+Z to undo)"
             )
 
     def show_grid_context_menu(self, pos):
         selected_paths = self.win.get_target_file_paths()
         any_readonly = any(self.is_archive_page_path(p) for p in selected_paths)
+        all_dirs = bool(selected_paths) and all(os.path.isdir(p) for p in selected_paths)
 
         menu = QMenu(self.win)
         menu.setStyleSheet("""
@@ -829,7 +1003,11 @@ class FileOperationsController:
         copy_action = menu.addAction("Copy")
         cut_action = menu.addAction("Cut")
         paste_action = menu.addAction("Paste")
-        rename_action = menu.addAction("Batch Rename..." if len(selected_paths) > 1 else "Rename...")
+        if all_dirs:
+            rename_label = "Batch Rename Folders..." if len(selected_paths) > 1 else "Rename Folder..."
+        else:
+            rename_label = "Batch Rename..." if len(selected_paths) > 1 else "Rename..."
+        rename_action = menu.addAction(rename_label)
         menu.addSeparator()
         delete_action = menu.addAction("Delete")
 
@@ -870,76 +1048,113 @@ class FileOperationsController:
         mime_data = clipboard.mimeData()
 
         if not mime_data.hasUrls():
-            self.win.set_status("No files found in clipboard to paste.")
+            self.win.set_status("No files or folders found in clipboard to paste.")
             return
 
         if self.win.current_watched_dir:
             self.win.file_watcher.removePaths(self.win.file_watcher.directories())
 
-        valid_exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'}
         newly_added_items = []
         copied_records = []
         moved_records = []
+        moved_src_keys = set()
         success_count = 0
         cut_paths = [p for p in (self._cut_source_paths or []) if not self.is_archive_page_path(p)]
+        cut_keys = {os.path.normcase(os.path.abspath(p)) for p in cut_paths}
         dest_dir_abs = os.path.abspath(self.win.current_watched_dir)
+        norm_dest_dir = os.path.normcase(dest_dir_abs)
 
         for url in mime_data.urls():
             src_path = url.toLocalFile()
-            if src_path and os.path.exists(src_path):
-                ext = os.path.splitext(src_path)[1].lower()
-                if ext not in valid_exts:
-                    continue
-                try:
-                    raw_name = os.path.basename(src_path)
-                    base, file_ext = os.path.splitext(raw_name)
-                    safe_base = sanitize_filename_component(base, fallback="image")
-                    safe_filename = f"{safe_base}{file_ext}"
-                    dest_path = os.path.abspath(os.path.join(dest_dir_abs, safe_filename))
+            if not src_path or not os.path.exists(src_path):
+                continue
+            src_abs = os.path.abspath(src_path)
+            norm_src = os.path.normcase(src_abs)
+            is_cut = norm_src in cut_keys
+
+            try:
+                if os.path.isdir(src_abs):
+                    if norm_src == norm_dest_dir or norm_dest_dir.startswith(norm_src + os.sep):
+                        continue
+                    if is_cut and os.path.normcase(os.path.dirname(src_abs)) == norm_dest_dir:
+                        continue
+                    raw_name = os.path.basename(src_abs)
+                    safe_name = sanitize_filename_component(raw_name, fallback="folder")
+                    dest_path = os.path.abspath(os.path.join(dest_dir_abs, safe_name))
                     if os.path.commonpath([dest_dir_abs, dest_path]) != dest_dir_abs:
                         continue
-                    suffix = "_"
                     counter = 1
                     while os.path.exists(dest_path):
-                        dest_path = os.path.join(dest_dir_abs, f"{safe_base}{suffix}{counter:04d}{file_ext}")
+                        dest_path = os.path.join(dest_dir_abs, f"{safe_name}_{counter:04d}")
                         counter += 1
 
-                    if cut_paths and os.path.abspath(src_path) in [os.path.abspath(p) for p in cut_paths]:
-                        shutil.move(src_path, dest_path)
-                        moved_records.append((os.path.abspath(src_path), os.path.abspath(dest_path)))
+                    if is_cut:
+                        shutil.move(src_abs, dest_path)
+                        moved_records.append((src_abs, os.path.abspath(dest_path)))
+                        moved_src_keys.add(norm_src)
                     else:
-                        shutil.copy2(src_path, dest_path)
-                        copied_records.append((os.path.abspath(src_path), os.path.abspath(dest_path)))
+                        shutil.copytree(src_abs, dest_path)
+                        copied_records.append((src_abs, os.path.abspath(dest_path)))
 
-                    file_stats = os.stat(dest_path)
-                    file_name = os.path.basename(dest_path)
-
-                    has_comfy = False
-                    if dest_path.lower().endswith(".png"):
-                        try:
-                            with Image.open(dest_path) as img:
-                                if hasattr(img, "text") and img.text and (
-                                        "workflow" in img.text or "prompt" in img.text):
-                                    has_comfy = True
-                        except Exception:
-                            pass
-
-                    item_data = {
-                        "file_path": dest_path,
-                        "filename": file_name.lower(),
-                        "display_name": (file_name[:16] + '..') if len(file_name) > 18 else file_name,
-                        "size": file_stats.st_size,
-                        "mtime": file_stats.st_mtime,
-                        "thumb_path": None,
-                        "has_comfy": has_comfy,
-                        "is_animated_gif": False,
-                    }
-
-                    newly_added_items.append(item_data)
-                    self.win.start_thumbnail_task(dest_path, self.win.scan_id)
                     success_count += 1
-                except Exception as e:
-                    print(f"Failed to paste/move {src_path}: {e}")
+                    continue
+
+                ext = os.path.splitext(src_abs)[1].lower()
+                if ext not in _VALID_IMAGE_EXTS:
+                    continue
+                if is_cut and os.path.normcase(os.path.dirname(src_abs)) == norm_dest_dir:
+                    continue
+
+                raw_name = os.path.basename(src_abs)
+                base, file_ext = os.path.splitext(raw_name)
+                safe_base = sanitize_filename_component(base, fallback="image")
+                safe_filename = f"{safe_base}{file_ext}"
+                dest_path = os.path.abspath(os.path.join(dest_dir_abs, safe_filename))
+                if os.path.commonpath([dest_dir_abs, dest_path]) != dest_dir_abs:
+                    continue
+                suffix = "_"
+                counter = 1
+                while os.path.exists(dest_path):
+                    dest_path = os.path.join(dest_dir_abs, f"{safe_base}{suffix}{counter:04d}{file_ext}")
+                    counter += 1
+
+                if is_cut:
+                    shutil.move(src_abs, dest_path)
+                    moved_records.append((src_abs, os.path.abspath(dest_path)))
+                    moved_src_keys.add(norm_src)
+                else:
+                    shutil.copy2(src_abs, dest_path)
+                    copied_records.append((src_abs, os.path.abspath(dest_path)))
+
+                file_stats = os.stat(dest_path)
+                file_name = os.path.basename(dest_path)
+
+                has_comfy = False
+                if dest_path.lower().endswith(".png"):
+                    try:
+                        with Image.open(dest_path) as img:
+                            if hasattr(img, "text") and img.text and (
+                                    "workflow" in img.text or "prompt" in img.text):
+                                has_comfy = True
+                    except Exception:
+                        pass
+
+                item_data = {
+                    "file_path": dest_path,
+                    "filename": file_name.lower(),
+                    "display_name": (file_name[:16] + '..') if len(file_name) > 18 else file_name,
+                    "size": file_stats.st_size,
+                    "mtime": file_stats.st_mtime,
+                    "thumb_path": None,
+                    "has_comfy": has_comfy,
+                    "is_animated_gif": False,
+                }
+
+                newly_added_items.append(item_data)
+                self.win.start_thumbnail_task(dest_path, self.win.scan_id)
+                success_count += 1
+            except Exception as e:
+                print(f"Failed to paste/move {src_path}: {e}")
 
         self._cut_source_paths = []
         if self.win.current_watched_dir:
@@ -951,11 +1166,19 @@ class FileOperationsController:
             if moved_records:
                 self.record_undo_action({"type": "move", "pairs": moved_records})
 
-            self.win.loaded_items.extend(newly_added_items)
+            if moved_src_keys:
+                self.win.loaded_items = [
+                    it for it in self.win.loaded_items
+                    if not (isinstance(it, dict) and (it.get("file_path") or it.get("folder_path")))
+                    or os.path.normcase(os.path.abspath(it.get("file_path") or it.get("folder_path"))) not in moved_src_keys
+                ]
+
+            if newly_added_items:
+                self.win.loaded_items.extend(newly_added_items)
             self._refresh_grid_after_file_op()
-            self.win.set_status(f"Successfully processed {success_count} file(s).")
+            self.win.set_status(f"Successfully processed {success_count} item(s).")
         else:
-            self.win.set_status("No valid image files pasted.")
+            self.win.set_status("No valid files or folders pasted.")
 
     def copy_selected_files(self, paths, cut=False):
         if cut:
@@ -965,7 +1188,9 @@ class FileOperationsController:
             raw_paths = writable_paths
         else:
             raw_paths = list(paths) if paths else [
-                item["file_path"] for item in self.win.loaded_items if item.get("file_path")
+                (item.get("file_path") or item.get("folder_path"))
+                for item in self.win.loaded_items
+                if isinstance(item, dict) and (item.get("file_path") or item.get("folder_path"))
             ]
 
         unique_paths = []
@@ -979,7 +1204,7 @@ class FileOperationsController:
                 unique_paths.append(abs_p)
 
         if not unique_paths:
-            self.win.set_status("No images available to copy.")
+            self.win.set_status("No items available to copy.")
             return
 
         clipboard = QGuiApplication.clipboard()
@@ -992,11 +1217,11 @@ class FileOperationsController:
 
         action_name = "Cut" if cut else "Copied"
         has_explicit_selection = bool(getattr(self.win.workspace_grid, "selected_file_paths", None))
-        target_desc = "selected file(s)" if has_explicit_selection else "entire gallery"
-        self.win.set_status(f"{action_name} {len(unique_paths)} file(s) ({target_desc}) to clipboard.")
+        target_desc = "selected item(s)" if has_explicit_selection else "entire gallery"
+        self.win.set_status(f"{action_name} {len(unique_paths)} item(s) ({target_desc}) to clipboard.")
 
     def _send_file_to_recycle_bin(self, target_path):
-        """Sends a single file to the OS Recycle Bin via send2trash or Win32 SHFileOperationW."""
+        """Sends a single file or folder to the OS Recycle Bin via send2trash or Win32 SHFileOperationW."""
         abs_target = os.path.abspath(target_path)
         if not os.path.exists(abs_target):
             return True, None
@@ -1008,7 +1233,7 @@ class FileOperationsController:
             send2trash(abs_target)
             if not os.path.exists(abs_target):
                 return True, None
-            last_err = "send2trash completed, but file still exists."
+            last_err = "send2trash completed, but item still exists."
         except ImportError:
             pass
         except Exception as exc:
@@ -1064,17 +1289,20 @@ class FileOperationsController:
     def delete_selected_files(self, paths):
         writable_paths, _ = self._filter_writable_paths(paths, "delete")
         if not writable_paths:
-            self.win.status_label.setText("Status: Deletion failed - No writable images selected.")
+            self.win.status_label.setText("Status: Deletion failed - No writable items selected.")
             return
 
         settings = load_settings(self.settings_file)
         confirm_enabled = bool(settings.get("confirm_on_delete", True))
         use_undo_staging = not (bool(settings.get("use_recycle_bin", True)))
+        all_dirs = all(os.path.isdir(p) for p in writable_paths if os.path.exists(p))
 
         if confirm_enabled:
+            target_noun = "folder(s)" if all_dirs else "item(s)"
+            dest_label = "undo staging" if use_undo_staging else "the Recycle Bin"
             reply = QMessageBox.question(
                 self.win, "Confirm Delete",
-                f"Are you sure you want to move {len(writable_paths)} selected file(s) to the Recycle Bin?",
+                f"Are you sure you want to move {len(writable_paths)} selected {target_noun} to {dest_label}?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No
             )
@@ -1088,6 +1316,7 @@ class FileOperationsController:
             self.win.file_watcher.removePaths(self.win.file_watcher.directories())
 
         deleted_paths = set()
+        deleted_keys = set()
         deleted_records = []
         failed_errors = []
 
@@ -1096,11 +1325,15 @@ class FileOperationsController:
             if os.path.exists(norm_path):
                 if use_undo_staging:
                     try:
-                        raw_base = sanitize_filename_component(os.path.basename(norm_path), fallback="file")
+                        raw_base = sanitize_filename_component(
+                            os.path.basename(norm_path),
+                            fallback="folder" if os.path.isdir(norm_path) else "file"
+                        )
                         staged_name = f"{uuid.uuid4().hex}_{raw_base}"
                         staged_path = os.path.join(self.win.undo_trash_dir, staged_name)
                         shutil.move(norm_path, staged_path)
                         deleted_paths.add(norm_path)
+                        deleted_keys.add(os.path.normcase(norm_path))
                         deleted_records.append((norm_path, staged_path))
                     except Exception as e:
                         failed_errors.append(f"{os.path.basename(norm_path)}: {e}")
@@ -1109,6 +1342,7 @@ class FileOperationsController:
                     ok, err = self._send_file_to_recycle_bin(norm_path)
                     if ok:
                         deleted_paths.add(norm_path)
+                        deleted_keys.add(os.path.normcase(norm_path))
                     else:
                         failed_errors.append(f"{os.path.basename(norm_path)}: {err}")
                         print(f"DEBUG Error moving {path} to Recycle Bin: {err}")
@@ -1122,27 +1356,31 @@ class FileOperationsController:
 
             self.win.loaded_items = [
                 item for item in self.win.loaded_items
-                if not item.get("file_path") or os.path.abspath(item["file_path"]) not in deleted_paths
+                if not isinstance(item, dict)
+                or not (item.get("file_path") or item.get("folder_path"))
+                or os.path.normcase(os.path.abspath(item.get("file_path") or item.get("folder_path"))) not in deleted_keys
             ]
-            if hasattr(self.win, "_apply_folder_cards_if_enabled"):
-                self.win._apply_folder_cards_if_enabled()
-            self.win.rebuild_path_index()
+            if hasattr(self.win.workspace_grid, "selected_file_paths"):
+                self.win.workspace_grid.selected_file_paths = {
+                    p for p in self.win.workspace_grid.selected_file_paths
+                    if os.path.normcase(os.path.abspath(p)) not in deleted_keys
+                }
+            if hasattr(self.win.workspace_grid, "pixmap_cache"):
+                for dp in deleted_paths:
+                    self.win.workspace_grid.pixmap_cache.pop(dp, None)
+
+            self._refresh_grid_after_file_op()
+
             image_only = [
                 it for it in self.win.loaded_items
                 if not (isinstance(it, dict) and it.get("is_folder"))
             ]
-            if self.win.current_watched_dir in self.win.folder_scan_cache:
-                self.win.folder_scan_cache[self.win.current_watched_dir] = list(image_only)
-
-            self.win.workspace_grid.set_cards(self.win.loaded_items)
-            self.win.workspace_grid.update()
-
             deleted_count = len(deleted_paths)
             total_remaining = len(image_only)
             if use_undo_staging:
-                status_msg = f"Deleted {deleted_count} file(s) (Ctrl+Z to undo). Total remaining: {total_remaining}"
+                status_msg = f"Deleted {deleted_count} item(s) (Ctrl+Z to undo). Total images: {total_remaining}"
             else:
-                status_msg = f"Moved {deleted_count} file(s) to Recycle Bin. Total remaining: {total_remaining}"
+                status_msg = f"Moved {deleted_count} item(s) to Recycle Bin. Total images: {total_remaining}"
             if failed_errors:
                 status_msg += f" ({len(failed_errors)} failed)"
             self.win.set_status(status_msg)
@@ -1152,7 +1390,7 @@ class FileOperationsController:
             )
         else:
             detail = f" ({failed_errors[0]})" if failed_errors else ""
-            self.win.set_status(f"Deletion failed: No files were removed.{detail}")
+            self.win.set_status(f"Deletion failed: No items were removed.{detail}")
 
     def flush_staged_trash_to_recycle_bin(self):
         trash_dir = getattr(self.win, "undo_trash_dir", None)

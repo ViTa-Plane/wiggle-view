@@ -603,11 +603,24 @@ class MainWindow(QMainWindow, WindowDragHandler):
 
         self.workspace_grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.workspace_grid.customContextMenuRequested.connect(self.file_ops.show_grid_context_menu)
+        self.workspace_grid.installEventFilter(self)
+
+        viewport = self.scroll_area.viewport()
+        if viewport is not None:
+            viewport.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            viewport.customContextMenuRequested.connect(
+                lambda vp_pos: self.file_ops.show_grid_context_menu(
+                    self.workspace_grid.mapFrom(viewport, vp_pos)
+                )
+            )
+            viewport.installEventFilter(self)
         self.workspace_grid.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self.workspace_grid.item_selected.connect(self.on_card_selected)
         self.workspace_grid.selection_changed.connect(self.on_selection_changed)
         self.workspace_grid.item_double_clicked.connect(self.open_image_viewer)
+        if hasattr(self.workspace_grid, "items_dropped_on_folder"):
+            self.workspace_grid.items_dropped_on_folder.connect(self.file_ops.move_files_to_folder)
         self.scroll_area.setWidget(self.workspace_grid)
 
         center_layout.addWidget(self.scroll_area, stretch=1)
@@ -1524,6 +1537,26 @@ class MainWindow(QMainWindow, WindowDragHandler):
             else:
                 handle.setVisible(not is_max)
                 handle.setEnabled(not is_max)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.ContextMenu:
+            grid = getattr(self, "workspace_grid", None)
+            viewport = self.scroll_area.viewport() if hasattr(self, "scroll_area") and self.scroll_area else None
+            if obj is grid and grid is not None:
+                pos = event.pos()
+                idx = grid._get_index_at_pos(pos) if hasattr(grid, "_get_index_at_pos") else -1
+                if not (0 <= idx < len(getattr(grid, "cards", ()) or ())) and getattr(grid, "selected_file_paths", None):
+                    grid.deselect_all()
+                self.file_ops.show_grid_context_menu(pos)
+                return True
+            if obj is viewport and viewport is not None and grid is not None:
+                grid_pos = grid.mapFrom(viewport, event.pos())
+                idx = grid._get_index_at_pos(grid_pos) if hasattr(grid, "_get_index_at_pos") else -1
+                if not (0 <= idx < len(getattr(grid, "cards", ()) or ())) and getattr(grid, "selected_file_paths", None):
+                    grid.deselect_all()
+                self.file_ops.show_grid_context_menu(grid_pos)
+                return True
+        return super().eventFilter(obj, event)
 
     def changeEvent(self, event):
         super().changeEvent(event)

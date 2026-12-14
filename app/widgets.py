@@ -259,6 +259,7 @@ class ResponsiveGridWidget(QWidget):
     item_selected = Signal(str, str)
     selection_changed = Signal(list)
     item_double_clicked = Signal(str)
+    items_dropped_on_folder = Signal(list, str)
 
     def __init__(self, cell_width=200, cell_height=220, image_size=170, parent=None):
         super().__init__(parent)
@@ -291,6 +292,9 @@ class ResponsiveGridWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StaticContents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setMouseTracking(True)
+
+
+        self.setAcceptDrops(True)
 
     def cache_thumbnail_image(self, file_path, qimage):
         self._in_flight_thumbs.discard(file_path)
@@ -352,12 +356,25 @@ class ResponsiveGridWidget(QWidget):
         self.update()
         self.selection_changed.emit(list(self.selected_file_paths))
 
+    def _min_viewport_height(self):
+        parent = self.parent()
+        if parent is not None and parent.height() > 0:
+            return parent.height()
+        scroll = self._find_scroll_area()
+        if scroll is not None and scroll.viewport() is not None and scroll.viewport().height() > 0:
+            return scroll.viewport().height()
+        return 100
+
     def sizeHint(self):
         parent_width = self.parent().width() if self.parent() else 800
         cols = max(1, parent_width // self.cell_width)
         rows = (len(self.cards) + cols - 1) // cols
         total_height = rows * self.cell_height
-        return QSize(parent_width, max(total_height, 100))
+        return QSize(max(1, parent_width), max(total_height, self._min_viewport_height()))
+
+    def minimumSizeHint(self):
+        parent_width = self.parent().width() if self.parent() else 800
+        return QSize(max(1, parent_width), self._min_viewport_height())
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1139,3 +1156,97 @@ class ResponsiveGridWidget(QWidget):
             self.item_selected.emit(target_path, target_item.get("display_name", os.path.basename(target_path)))
 
         event.accept()
+
+    def _drop_target_folder_at_pos(self, pos: QPoint, urls) -> str | None:
+        idx = self._get_index_at_pos(pos)
+        if not (0 <= idx < len(self.cards)):
+            return None
+        target_item = self.cards[idx]
+        target_path = target_item.get("file_path") if isinstance(target_item, dict) else None
+        if not target_path or not os.path.isdir(target_path):
+            return None
+        abs_dst = os.path.abspath(target_path)
+        norm_dst = os.path.normcase(abs_dst)
+        for u in urls:
+            if not u.isLocalFile():
+                continue
+            src = u.toLocalFile()
+            if not src or not os.path.exists(src):
+                continue
+            abs_src = os.path.abspath(src)
+            norm_src = os.path.normcase(abs_src)
+            if os.path.isdir(abs_src) and (norm_src == norm_dst or norm_dst.startswith(norm_src + os.sep)):
+                continue
+            return abs_dst
+        return None
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.setDropAction(
+                Qt.DropAction.CopyAction
+                if (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                else Qt.DropAction.MoveAction
+            )
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if not event.mimeData().hasUrls():
+            event.ignore()
+            return
+        target_dir = self._drop_target_folder_at_pos(event.position().toPoint(), event.mimeData().urls())
+        if target_dir:
+            event.setDropAction(
+                Qt.DropAction.CopyAction
+                if (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                else Qt.DropAction.MoveAction
+            )
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        if not event.mimeData().hasUrls():
+            event.ignore()
+            return
+        urls = event.mimeData().urls()
+        target_dir = self._drop_target_folder_at_pos(event.position().toPoint(), urls)
+        if not target_dir:
+            event.ignore()
+            return
+        norm_dst = os.path.normcase(target_dir)
+        valid_srcs = []
+        for u in urls:
+            if not u.isLocalFile():
+                continue
+            p = u.toLocalFile()
+            if not p or not os.path.exists(p):
+                continue
+            abs_p = os.path.abspath(p)
+            norm_p = os.path.normcase(abs_p)
+            if os.path.isdir(abs_p) and (norm_p == norm_dst or norm_dst.startswith(norm_p + os.sep)):
+                continue
+            valid_srcs.append(abs_p)
+        if valid_srcs:
+            event.setDropAction(
+                Qt.DropAction.CopyAction
+                if (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                else Qt.DropAction.MoveAction
+            )
+            event.accept()
+            self.items_dropped_on_folder.emit(valid_srcs, target_dir)
+        else:
+            event.ignore()
+
+    def contextMenuEvent(self, event):
+        pos = event.pos()
+        index = self._get_index_at_pos(pos)
+        if not (0 <= index < len(self.cards)):
+            if self.selected_file_paths:
+                self.deselect_all()
+        if self.contextMenuPolicy() == Qt.ContextMenuPolicy.CustomContextMenu:
+            self.customContextMenuRequested.emit(pos)
+            event.accept()
+            return
+        super().contextMenuEvent(event)
